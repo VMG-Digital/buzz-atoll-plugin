@@ -38,7 +38,7 @@ function apply(ctx) {
 			return () => {
 				listeners.delete(l);
 			};
-		}, () => version);
+		}, () => version, () => version);
 	}
 	class ApiError extends Error {
 		status;
@@ -224,9 +224,11 @@ function apply(ctx) {
 			color: "inherit",
 			verticalAlign: "baseline"
 		};
-		if (!issue) return /* @__PURE__ */ React.createElement("span", {
+		const prefix = text.split("-")[0];
+		const mismatch = issue && prefix !== "ATOLL" && issue.project && issue.project.prefix !== prefix;
+		if (!issue || mismatch) return /* @__PURE__ */ React.createElement("span", {
 			style: base,
-			title: error || (issue === null ? "No Atoll task with this number" : "Loading…")
+			title: error || (issue === void 0 ? "Loading…" : "No Atoll task with this key")
 		}, text);
 		return /* @__PURE__ */ React.createElement("a", {
 			href: issue.url || void 0,

@@ -53,6 +53,7 @@ export function apply(ctx: Context) {
     return useSyncExternalStore(
       (l: () => void) => { listeners.add(l); return () => { listeners.delete(l); }; },
       () => version,
+      () => version,
     );
   }
 
@@ -208,8 +209,11 @@ export function apply(ctx: Context) {
       border, background: surface, fontSize: "0.92em", lineHeight: 1.5, whiteSpace: "nowrap",
       textDecoration: "none", color: "inherit", verticalAlign: "baseline",
     };
-    if (!issue) {
-      return <span style={base} title={error || (issue === null ? "No Atoll task with this number" : "Loading…")}>{text}</span>;
+    const prefix = text.split("-")[0];
+    // Atoll numbers are org-wide, so check that the key's prefix matches the task's project.
+    const mismatch = issue && prefix !== "ATOLL" && issue.project && issue.project.prefix !== prefix;
+    if (!issue || mismatch) {
+      return <span style={base} title={error || (issue === undefined ? "Loading…" : "No Atoll task with this key")}>{text}</span>;
     }
     return (
       <a
