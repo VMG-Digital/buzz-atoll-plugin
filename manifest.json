@@ -1,0 +1,13 @@
+{
+  "id": "com.vmgdigital.atoll",
+  "name": "Atoll",
+  "apiVersion": 1,
+  "description": "See Atoll tasks inside Buzz: a project board page, live chips for task keys such as VC-6670, and cards for Atoll links.",
+  "discovery": {
+    "category": "productivity",
+    "tags": ["Atoll", "Tasks", "Projects"]
+  },
+  "host": {
+    "networkOrigins": ["https://atoll-proxy.vmgautomation.com"]
+  }
+}
