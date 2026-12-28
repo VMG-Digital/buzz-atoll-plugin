@@ -112,7 +112,8 @@ var inject = [
 	"pages",
 	"conversation",
 	"settingsCards",
-	"host"
+	"host",
+	"panels"
 ];
 var PROXY = "https://atoll-proxy.vmgautomation.com";
 var TOKEN_KEY = "com.vmgdigital.atoll.proxyToken";
@@ -484,6 +485,164 @@ function apply(ctx) {
 		title: "Atoll task links",
 		matches: (url) => LINK_RE.test(url),
 		component: LinkCard
+	});
+	function fmtDate(iso) {
+		if (!iso) return "—";
+		const d = new Date(iso);
+		return isNaN(d.getTime()) ? iso : d.toLocaleDateString(void 0, {
+			year: "numeric",
+			month: "short",
+			day: "numeric"
+		});
+	}
+	function fmtDateTime(iso) {
+		const d = new Date(iso);
+		return isNaN(d.getTime()) ? iso : d.toLocaleString(void 0, {
+			month: "short",
+			day: "numeric",
+			hour: "2-digit",
+			minute: "2-digit"
+		});
+	}
+	function Field({ label, children }) {
+		return /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 12,
+			color: subtle,
+			paddingTop: 2
+		} }, label), /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 13,
+			minWidth: 0,
+			overflowWrap: "anywhere"
+		} }, children));
+	}
+	function TaskPanel({ target }) {
+		useVersion();
+		const number = Number(LINK_RE.exec(target)?.[1] || 0);
+		const [detail, setDetail] = useState(null);
+		const [error, setError] = useState("");
+		const [tick, setTick] = useState(0);
+		const [showAllText, setShowAllText] = useState(false);
+		useEffect(() => {
+			if (!number) return;
+			let live = true;
+			setError("");
+			api(`/v1/issues/${number}/detail`).then((d) => {
+				if (live) setDetail(d);
+			}, (err) => {
+				if (live) setError(err.message);
+			});
+			return () => {
+				live = false;
+			};
+		}, [
+			number,
+			tick,
+			authState
+		]);
+		const page = {
+			padding: "var(--space-5, 14px)",
+			fontFamily: "var(--font-sans)",
+			color: "var(--text-standard)",
+			display: "flex",
+			flexDirection: "column",
+			gap: 12,
+			boxSizing: "border-box",
+			height: "100%",
+			overflowY: "auto"
+		};
+		if (!number) return /* @__PURE__ */ React.createElement("section", { style: page }, "Not an Atoll task link.");
+		if (error && !detail) return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("div", { style: { color: subtle } }, "Atoll: ", error), /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			onClick: () => setTick(tick + 1)
+		}, "Try again"));
+		if (!detail) return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("div", { style: { color: subtle } }, "Loading Atoll task #", number, "…"));
+		const { issue } = detail;
+		const longText = detail.description.length > 700 && !showAllText;
+		return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			alignItems: "center",
+			gap: 8,
+			fontSize: 12,
+			color: subtle
+		} }, /* @__PURE__ */ React.createElement("span", { style: { fontWeight: 600 } }, issue.key), issue.project ? /* @__PURE__ */ React.createElement("span", null, "· ", issue.project.name) : null, /* @__PURE__ */ React.createElement("span", { style: {
+			marginLeft: "auto",
+			display: "flex",
+			gap: 6
+		} }, /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			onClick: () => setTick(tick + 1),
+			title: "Refresh"
+		}, "Refresh"), issue.url ? /* @__PURE__ */ React.createElement("a", {
+			href: issue.url,
+			target: "_blank",
+			rel: "noreferrer",
+			style: { color: "inherit" }
+		}, "Open in Atoll ↗") : null)), /* @__PURE__ */ React.createElement("h2", { style: {
+			margin: 0,
+			fontSize: 18,
+			lineHeight: 1.3
+		} }, issue.title), /* @__PURE__ */ React.createElement("div", { style: {
+			display: "grid",
+			gridTemplateColumns: "max-content 1fr",
+			gap: "6px 14px",
+			alignItems: "start",
+			border,
+			borderRadius: 8,
+			background: surface,
+			padding: "10px 12px"
+		} }, /* @__PURE__ */ React.createElement(Field, { label: "Status" }, /* @__PURE__ */ React.createElement("span", { style: {
+			display: "inline-flex",
+			alignItems: "center",
+			gap: 6
+		} }, /* @__PURE__ */ React.createElement(Dot, { color: issue.statusColor }), issue.statusLabel)), /* @__PURE__ */ React.createElement(Field, { label: "Assignee" }, assigneeText(issue)), /* @__PURE__ */ React.createElement(Field, { label: "Priority" }, issue.priority ? PRIORITY[issue.priority] || `P${issue.priority}` : "None"), /* @__PURE__ */ React.createElement(Field, { label: "Due" }, issue.dueDate ? fmtDate(issue.dueDate) : "—"), detail.labels.length ? /* @__PURE__ */ React.createElement(Field, { label: "Labels" }, detail.labels.join(", ")) : null, detail.subtasks.total ? /* @__PURE__ */ React.createElement(Field, { label: "Subtasks" }, detail.subtasks.done, " of ", detail.subtasks.total, " done") : null, /* @__PURE__ */ React.createElement(Field, { label: "Created" }, fmtDate(detail.createdAt), detail.creator ? ` by ${detail.creator.name}` : ""), /* @__PURE__ */ React.createElement(Field, { label: "Updated" }, fmtDate(issue.updatedAt)), issue.archived ? /* @__PURE__ */ React.createElement(Field, { label: "Archived" }, "Yes") : null), detail.description ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 12,
+			color: subtle,
+			marginBottom: 4
+		} }, "Description"), /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 13,
+			lineHeight: 1.5,
+			whiteSpace: "pre-wrap",
+			overflowWrap: "anywhere"
+		} }, longText ? detail.description.slice(0, 700) + "…" : detail.description), detail.description.length > 700 ? /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			onClick: () => setShowAllText(!showAllText),
+			style: {
+				marginTop: 4,
+				fontSize: 12
+			}
+		}, showAllText ? "Show less" : "Show more") : null) : null, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 12,
+			color: subtle,
+			marginBottom: 6
+		} }, "Comments (", detail.commentCount, ")", detail.commentCount > detail.comments.length ? ` · latest ${detail.comments.length}` : ""), detail.comments.length ? detail.comments.map((c) => /* @__PURE__ */ React.createElement("div", {
+			key: c.id,
+			style: {
+				borderTop: border,
+				padding: "8px 0"
+			}
+		}, /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 12,
+			color: subtle,
+			marginBottom: 2
+		} }, /* @__PURE__ */ React.createElement("span", { style: {
+			fontWeight: 600,
+			color: "var(--text-standard, inherit)"
+		} }, c.author), c.authorType === "agent" ? " · agent" : "", " · ", fmtDateTime(c.createdAt)), /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 13,
+			lineHeight: 1.45,
+			whiteSpace: "pre-wrap",
+			overflowWrap: "anywhere"
+		} }, c.body))) : /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 13,
+			color: subtle
+		} }, "No comments.")));
+	}
+	ctx.panels.register({
+		id: "atoll-task",
+		title: "Atoll task",
+		matches: (url) => ready() && LINK_RE.test(url),
+		deferUntilShown: true,
+		component: TaskPanel
 	});
 	function TokenForm() {
 		useVersion();

@@ -5,6 +5,7 @@ Shows VMG's Atoll tasks inside the Buzz desktop app.
 - **Board page**: pick a project, see its columns and task cards, filter, or search all tasks.
 - **Task key chips**: keys such as `VC-6670` in any message (from people or agents) show a status dot and status. Hover for title and assignee; click to open in Atoll.
 - **Link cards**: Atoll issue links (`https://atollhq.com/<org>/projects/<slug>/issues/<n>`) render as a card with title, status, assignee and priority.
+- **Task panel**: click a chip, card or Atoll link to open the task beside the conversation: status, assignee, priority, due date, labels, description and recent comments.
 
 ## Install in Buzz
 

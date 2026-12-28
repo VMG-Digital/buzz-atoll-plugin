@@ -1,7 +1,7 @@
 import type { Context } from "@buzz/author";
 import { generateKey, sign, sha256 } from "./schnorr";
 
-export const inject = ["react", "pages", "conversation", "settingsCards", "host"];
+export const inject = ["react", "pages", "conversation", "settingsCards", "host", "panels"];
 
 const PROXY = "https://atoll-proxy.vmgautomation.com";
 const TOKEN_KEY = "com.vmgdigital.atoll.proxyToken";
@@ -27,6 +27,17 @@ type Issue = {
 };
 type Project = { id: string; name: string; slug: string; prefix: string; color: string | null; icon: string | null };
 type Column = { key: string; label: string; color: string | null; position: number; total?: number };
+type Detail = {
+  issue: Issue;
+  description: string;
+  createdAt: string;
+  creator: { name: string; type: string } | null;
+  labels: string[];
+  subtasks: { total: number; done: number };
+  columns: { key: string; label: string; color: string | null }[];
+  comments: { id: string; author: string; authorType: string | null; createdAt: string; body: string }[];
+  commentCount: number;
+};
 type Board = { project: Project; columns: Column[]; issues: Issue[]; truncated: boolean };
 
 // ---------------------------------------------------------------------------
@@ -350,6 +361,112 @@ export function apply(ctx: Context) {
     component: LinkCard,
   });
 
+
+  // -------------------------------------------------------------------------
+  // Task panel: opens beside the conversation when a chip, card or Atoll link
+  // is clicked. Target is the Atoll issue URL (same pattern as link cards).
+  function fmtDate(iso: string | null | undefined) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? iso : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  }
+  function fmtDateTime(iso: string) {
+    const d = new Date(iso);
+    return isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  function Field({ label, children }: { label: string; children: any }) {
+    return (
+      <>
+        <div style={{ fontSize: 12, color: subtle, paddingTop: 2 }}>{label}</div>
+        <div style={{ fontSize: 13, minWidth: 0, overflowWrap: "anywhere" }}>{children}</div>
+      </>
+    );
+  }
+
+  function TaskPanel({ target }: { target: string; close(): void }) {
+    useVersion();
+    const number = Number(LINK_RE.exec(target)?.[1] || 0);
+    const [detail, setDetail] = useState<Detail | null>(null);
+    const [error, setError] = useState("");
+    const [tick, setTick] = useState(0);
+    const [showAllText, setShowAllText] = useState(false);
+    useEffect(() => {
+      if (!number) return;
+      let live = true;
+      setError("");
+      api<Detail>(`/v1/issues/${number}/detail`).then(
+        (d) => { if (live) setDetail(d); },
+        (err) => { if (live) setError((err as Error).message); },
+      );
+      return () => { live = false; };
+    }, [number, tick, authState]);
+
+    const page: any = { padding: "var(--space-5, 14px)", fontFamily: "var(--font-sans)", color: "var(--text-standard)", display: "flex", flexDirection: "column", gap: 12, boxSizing: "border-box", height: "100%", overflowY: "auto" };
+    if (!number) return <section style={page}>Not an Atoll task link.</section>;
+    if (error && !detail) return <section style={page}><div style={{ color: subtle }}>Atoll: {error}</div><button type="button" onClick={() => setTick(tick + 1)}>Try again</button></section>;
+    if (!detail) return <section style={page}><div style={{ color: subtle }}>Loading Atoll task #{number}…</div></section>;
+
+    const { issue } = detail;
+    const longText = detail.description.length > 700 && !showAllText;
+    return (
+      <section style={page}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: subtle }}>
+          <span style={{ fontWeight: 600 }}>{issue.key}</span>
+          {issue.project ? <span>· {issue.project.name}</span> : null}
+          <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+            <button type="button" onClick={() => setTick(tick + 1)} title="Refresh">Refresh</button>
+            {issue.url ? <a href={issue.url} target="_blank" rel="noreferrer" style={{ color: "inherit" }}>Open in Atoll ↗</a> : null}
+          </span>
+        </div>
+        <h2 style={{ margin: 0, fontSize: 18, lineHeight: 1.3 }}>{issue.title}</h2>
+        <div style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "6px 14px", alignItems: "start", border, borderRadius: 8, background: surface, padding: "10px 12px" }}>
+          <Field label="Status"><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><Dot color={issue.statusColor} />{issue.statusLabel}</span></Field>
+          <Field label="Assignee">{assigneeText(issue)}</Field>
+          <Field label="Priority">{issue.priority ? (PRIORITY[issue.priority] || `P${issue.priority}`) : "None"}</Field>
+          <Field label="Due">{issue.dueDate ? fmtDate(issue.dueDate) : "—"}</Field>
+          {detail.labels.length ? <Field label="Labels">{detail.labels.join(", ")}</Field> : null}
+          {detail.subtasks.total ? <Field label="Subtasks">{detail.subtasks.done} of {detail.subtasks.total} done</Field> : null}
+          <Field label="Created">{fmtDate(detail.createdAt)}{detail.creator ? ` by ${detail.creator.name}` : ""}</Field>
+          <Field label="Updated">{fmtDate(issue.updatedAt)}</Field>
+          {issue.archived ? <Field label="Archived">Yes</Field> : null}
+        </div>
+        {detail.description ? (
+          <div>
+            <div style={{ fontSize: 12, color: subtle, marginBottom: 4 }}>Description</div>
+            <div style={{ fontSize: 13, lineHeight: 1.5, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+              {longText ? detail.description.slice(0, 700) + "…" : detail.description}
+            </div>
+            {detail.description.length > 700 ? (
+              <button type="button" onClick={() => setShowAllText(!showAllText)} style={{ marginTop: 4, fontSize: 12 }}>{showAllText ? "Show less" : "Show more"}</button>
+            ) : null}
+          </div>
+        ) : null}
+        <div>
+          <div style={{ fontSize: 12, color: subtle, marginBottom: 6 }}>
+            Comments ({detail.commentCount}){detail.commentCount > detail.comments.length ? ` · latest ${detail.comments.length}` : ""}
+          </div>
+          {detail.comments.length ? detail.comments.map((c) => (
+            <div key={c.id} style={{ borderTop: border, padding: "8px 0" }}>
+              <div style={{ fontSize: 12, color: subtle, marginBottom: 2 }}>
+                <span style={{ fontWeight: 600, color: "var(--text-standard, inherit)" }}>{c.author}</span>
+                {c.authorType === "agent" ? " · agent" : ""} · {fmtDateTime(c.createdAt)}
+              </div>
+              <div style={{ fontSize: 13, lineHeight: 1.45, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{c.body}</div>
+            </div>
+          )) : <div style={{ fontSize: 13, color: subtle }}>No comments.</div>}
+        </div>
+      </section>
+    );
+  }
+
+  ctx.panels.register({
+    id: "atoll-task",
+    title: "Atoll task",
+    matches: (url) => ready() && LINK_RE.test(url),
+    deferUntilShown: true,
+    component: TaskPanel,
+  });
   // -------------------------------------------------------------------------
   // Token form, used by the settings card and the page.
   function TokenForm() {
