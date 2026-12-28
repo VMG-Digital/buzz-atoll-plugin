@@ -22,3 +22,16 @@ pnpm build   # writes plugin.js
 ```
 
 Private Atoll projects are hidden by the proxy.
+
+## Install in Buzz
+
+1. Settings → Plugins → Add a plugin.
+2. In "Git or GitHub repository", paste `VMG-Digital/buzz-atoll-plugin` and click Find.
+3. Install, approve the access review, and enable the plugin.
+4. Settings → Atoll: paste your access token and press Save.
+
+The plugin reads Atoll data only through the VMG read-only proxy (`atoll-proxy.vmgautomation.com`), which needs the token. No token is stored in this repository.
+
+## Develop
+
+`manifest.json` and `plugin.js` at the repo root are the built plugin that Buzz loads. Source is in `src/`. Build with `pnpm install && pnpm build`, then commit the rebuilt `plugin.js`.
