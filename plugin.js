@@ -259,6 +259,38 @@ function apply(ctx) {
 			throw new ApiError(502, "Atoll proxy sent a bad response");
 		}
 	}
+	async function apiPatch(path, body, retried = false) {
+		const token = await sessionToken();
+		const res = await ctx.host.request({
+			url: PROXY + path,
+			method: "PATCH",
+			headers: {
+				Authorization: `Bearer ${token}`,
+				"Content-Type": "application/json",
+				Accept: "application/json"
+			},
+			body: JSON.stringify(body),
+			timeoutMs: 2e4
+		});
+		if (res.status === 401 && !retried) {
+			if (session?.token === token) session = null;
+			return apiPatch(path, body, true);
+		}
+		let data = null;
+		try {
+			data = JSON.parse(res.body);
+		} catch {}
+		if (res.status >= 400) throw new ApiError(res.status, data?.error || `Atoll proxy error ${res.status}`);
+		return data;
+	}
+	let membersPromise = null;
+	function getMembers() {
+		if (!membersPromise) membersPromise = api("/v1/members").then((r) => r.members, (e) => {
+			membersPromise = null;
+			throw e;
+		});
+		return membersPromise;
+	}
 	let projects = [];
 	let orgSlug = "";
 	let prefixes = /* @__PURE__ */ new Set(["ATOLL"]);
@@ -317,11 +349,10 @@ function apply(ctx) {
 		return state;
 	}
 	const PRIORITY = {
-		0: "None",
-		1: "Urgent",
-		2: "High",
-		3: "Medium",
-		4: "Low"
+		0: "Urgent",
+		1: "High",
+		2: "Medium",
+		3: "Low"
 	};
 	const subtle = "var(--text-subtle, rgba(127,127,127,0.95))";
 	const border = "1px solid var(--border-standard, rgba(127,127,127,0.28))";
@@ -392,7 +423,7 @@ function apply(ctx) {
 			fontSize: 12,
 			color: subtle,
 			flexWrap: "wrap"
-		} }, /* @__PURE__ */ React.createElement("span", null, assigneeText(issue)), issue.priority ? /* @__PURE__ */ React.createElement("span", null, PRIORITY[issue.priority] || `P${issue.priority}`) : null, issue.dueDate ? /* @__PURE__ */ React.createElement("span", null, "Due ", issue.dueDate) : null, issue.archived ? /* @__PURE__ */ React.createElement("span", null, "Archived") : null));
+		} }, /* @__PURE__ */ React.createElement("span", null, assigneeText(issue)), issue.priority != null && issue.priority < 3 ? /* @__PURE__ */ React.createElement("span", null, PRIORITY[issue.priority] || `P${issue.priority}`) : null, issue.dueDate ? /* @__PURE__ */ React.createElement("span", null, "Due ", issue.dueDate) : null, issue.archived ? /* @__PURE__ */ React.createElement("span", null, "Archived") : null));
 	}
 	function NeedsToken({ inline }) {
 		if (inline) return null;
@@ -522,6 +553,12 @@ function apply(ctx) {
 		const [error, setError] = useState("");
 		const [tick, setTick] = useState(0);
 		const [showAllText, setShowAllText] = useState(false);
+		const [members, setMembers] = useState([]);
+		const [saving, setSaving] = useState("");
+		const [saveMsg, setSaveMsg] = useState("");
+		useEffect(() => {
+			getMembers().then(setMembers, () => {});
+		}, []);
 		useEffect(() => {
 			if (!number) return;
 			let live = true;
@@ -557,6 +594,37 @@ function apply(ctx) {
 		}, "Try again"));
 		if (!detail) return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("div", { style: { color: subtle } }, "Loading Atoll task #", number, "…"));
 		const { issue } = detail;
+		const canEdit = authState === "ok";
+		const assigneeIds = issue.assignees.map((a) => a.id).filter((id) => !!id);
+		async function save(field, body) {
+			setSaving(field);
+			setSaveMsg("");
+			try {
+				const r = await apiPatch(`/v1/issues/${number}`, body);
+				issueCache.delete(number);
+				setSaveMsg(r.changed ? r.commented === false ? "Saved (could not add the history comment)." : "Saved." : "");
+				setTick((t) => t + 1);
+				bump();
+			} catch (err) {
+				setSaveMsg(`Not saved: ${err.message}`);
+			} finally {
+				setSaving("");
+			}
+		}
+		const control = {
+			padding: "3px 6px",
+			border,
+			borderRadius: 6,
+			background: "transparent",
+			color: "inherit",
+			fontSize: 13,
+			maxWidth: "100%"
+		};
+		const statusOptions = detail.columns.length ? detail.columns : [{
+			key: issue.status,
+			label: issue.statusLabel,
+			color: issue.statusColor
+		}];
 		const longText = detail.description.length > 700 && !showAllText;
 		return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("div", { style: {
 			display: "flex",
@@ -594,7 +662,95 @@ function apply(ctx) {
 			display: "inline-flex",
 			alignItems: "center",
 			gap: 6
-		} }, /* @__PURE__ */ React.createElement(Dot, { color: issue.statusColor }), issue.statusLabel)), /* @__PURE__ */ React.createElement(Field, { label: "Assignee" }, assigneeText(issue)), /* @__PURE__ */ React.createElement(Field, { label: "Priority" }, issue.priority ? PRIORITY[issue.priority] || `P${issue.priority}` : "None"), /* @__PURE__ */ React.createElement(Field, { label: "Due" }, issue.dueDate ? fmtDate(issue.dueDate) : "—"), detail.labels.length ? /* @__PURE__ */ React.createElement(Field, { label: "Labels" }, detail.labels.join(", ")) : null, detail.subtasks.total ? /* @__PURE__ */ React.createElement(Field, { label: "Subtasks" }, detail.subtasks.done, " of ", detail.subtasks.total, " done") : null, /* @__PURE__ */ React.createElement(Field, { label: "Created" }, fmtDate(detail.createdAt), detail.creator ? ` by ${detail.creator.name}` : ""), /* @__PURE__ */ React.createElement(Field, { label: "Updated" }, fmtDate(issue.updatedAt)), issue.archived ? /* @__PURE__ */ React.createElement(Field, { label: "Archived" }, "Yes") : null), detail.description ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: {
+		} }, /* @__PURE__ */ React.createElement(Dot, { color: issue.statusColor }), canEdit ? /* @__PURE__ */ React.createElement("select", {
+			value: issue.status,
+			disabled: !!saving,
+			onChange: (e) => void save("status", { status: e.currentTarget.value }),
+			style: control
+		}, statusOptions.map((c) => /* @__PURE__ */ React.createElement("option", {
+			key: c.key,
+			value: c.key
+		}, c.label))) : issue.statusLabel)), /* @__PURE__ */ React.createElement(Field, { label: "Assignee" }, canEdit && members.length ? /* @__PURE__ */ React.createElement("span", { style: {
+			display: "flex",
+			flexWrap: "wrap",
+			gap: 4,
+			alignItems: "center"
+		} }, assigneeIds.map((id) => {
+			const m = { name: issue.assignees.find((a) => a.id === id)?.name || members.find((x) => x.id === id)?.name || "Someone" };
+			return /* @__PURE__ */ React.createElement("span", {
+				key: id,
+				style: {
+					display: "inline-flex",
+					alignItems: "center",
+					gap: 4,
+					border,
+					borderRadius: 999,
+					padding: "0 4px 0 8px"
+				}
+			}, m.name, /* @__PURE__ */ React.createElement("button", {
+				type: "button",
+				title: `Remove ${m.name}`,
+				disabled: !!saving,
+				onClick: () => void save("assignee", { assigneeIds: assigneeIds.filter((x) => x !== id) }),
+				style: {
+					border: "none",
+					background: "transparent",
+					color: "inherit",
+					cursor: "pointer",
+					padding: "0 2px"
+				}
+			}, "×"));
+		}), /* @__PURE__ */ React.createElement("select", {
+			value: "",
+			disabled: !!saving,
+			onChange: (e) => {
+				const v = e.currentTarget.value;
+				if (v) save("assignee", { assigneeIds: [...assigneeIds, v] });
+			},
+			style: control
+		}, /* @__PURE__ */ React.createElement("option", { value: "" }, assigneeIds.length ? "+ Add" : "Unassigned — assign…"), members.filter((m) => !assigneeIds.includes(m.id)).map((m) => /* @__PURE__ */ React.createElement("option", {
+			key: m.id,
+			value: m.id
+		}, m.name, m.type === "agent" ? " (agent)" : "")))) : assigneeText(issue)), /* @__PURE__ */ React.createElement(Field, { label: "Priority" }, canEdit ? /* @__PURE__ */ React.createElement("select", {
+			value: String(issue.priority ?? 3),
+			disabled: !!saving,
+			onChange: (e) => void save("priority", { priority: Number(e.currentTarget.value) }),
+			style: control
+		}, [
+			0,
+			1,
+			2,
+			3
+		].map((p) => /* @__PURE__ */ React.createElement("option", {
+			key: p,
+			value: String(p)
+		}, PRIORITY[p]))) : issue.priority != null ? PRIORITY[issue.priority] || `P${issue.priority}` : "—"), /* @__PURE__ */ React.createElement(Field, { label: "Due" }, canEdit ? /* @__PURE__ */ React.createElement("span", { style: {
+			display: "inline-flex",
+			gap: 6,
+			alignItems: "center"
+		} }, /* @__PURE__ */ React.createElement("input", {
+			type: "date",
+			value: issue.dueDate ? String(issue.dueDate).slice(0, 10) : "",
+			disabled: !!saving,
+			onChange: (e) => {
+				const v = e.currentTarget.value;
+				if (v) save("due", { dueDate: v });
+			},
+			style: control
+		}), issue.dueDate ? /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			disabled: !!saving,
+			onClick: () => void save("due", { dueDate: null }),
+			style: { fontSize: 12 }
+		}, "Clear") : null) : issue.dueDate ? fmtDate(issue.dueDate) : "—"), detail.labels.length ? /* @__PURE__ */ React.createElement(Field, { label: "Labels" }, detail.labels.join(", ")) : null, detail.subtasks.total ? /* @__PURE__ */ React.createElement(Field, { label: "Subtasks" }, detail.subtasks.done, " of ", detail.subtasks.total, " done") : null, /* @__PURE__ */ React.createElement(Field, { label: "Created" }, fmtDate(detail.createdAt), detail.creator ? ` by ${detail.creator.name}` : ""), /* @__PURE__ */ React.createElement(Field, { label: "Updated" }, fmtDate(issue.updatedAt)), issue.archived ? /* @__PURE__ */ React.createElement(Field, { label: "Archived" }, "Yes") : null), saving || saveMsg ? /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 12,
+			color: subtle,
+			marginTop: -6
+		} }, saving ? "Saving…" : saveMsg) : null, canEdit ? /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 11,
+			color: subtle,
+			marginTop: -6
+		} }, "Changes are saved to Atoll right away, with a comment that names you.") : null, detail.description ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { style: {
 			fontSize: 12,
 			color: subtle,
 			marginBottom: 4

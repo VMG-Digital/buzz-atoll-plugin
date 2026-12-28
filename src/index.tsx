@@ -8,7 +8,7 @@ const TOKEN_KEY = "com.vmgdigital.atoll.proxyToken";
 const PROJECT_KEY = "com.vmgdigital.atoll.lastProject";
 const ISSUE_TTL_MS = 30_000;
 
-type Assignee = { name: string; type: string; avatarUrl: string | null };
+type Assignee = { id?: string; name: string; type: string; avatarUrl: string | null };
 type Issue = {
   id: string;
   number: number;
@@ -166,6 +166,30 @@ export function apply(ctx: Context) {
     try { return JSON.parse(res.body) as T; } catch { throw new ApiError(502, "Atoll proxy sent a bad response"); }
   }
 
+  // Edits (PATCH). Needs a Buzz sign-in; the proxy refuses the legacy token for writes.
+  async function apiPatch<T>(path: string, body: unknown, retried = false): Promise<T> {
+    const token = await sessionToken();
+    const res = await ctx.host.request({
+      url: PROXY + path,
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body),
+      timeoutMs: 20_000,
+    });
+    if (res.status === 401 && !retried) { if (session?.token === token) session = null; return apiPatch<T>(path, body, true); }
+    let data: any = null;
+    try { data = JSON.parse(res.body); } catch { /* ignore */ }
+    if (res.status >= 400) throw new ApiError(res.status, data?.error || `Atoll proxy error ${res.status}`);
+    return data as T;
+  }
+
+  type Member = { id: string; name: string; type: string; avatarUrl: string | null };
+  let membersPromise: Promise<Member[]> | null = null;
+  function getMembers() {
+    if (!membersPromise) membersPromise = api<{ members: Member[] }>("/v1/members").then((r) => r.members, (e) => { membersPromise = null; throw e; });
+    return membersPromise;
+  }
+
   // Meta: project list, used for key prefixes and the board picker.
   let projects: Project[] = [];
   let orgSlug = "";
@@ -223,7 +247,8 @@ export function apply(ctx: Context) {
 
   // -------------------------------------------------------------------------
   // Presentation helpers
-  const PRIORITY: Record<number, string> = { 0: "None", 1: "Urgent", 2: "High", 3: "Medium", 4: "Low" };
+  // Atoll priority: 0 urgent, 1 high, 2 medium, 3 low (no empty value).
+  const PRIORITY: Record<number, string> = { 0: "Urgent", 1: "High", 2: "Medium", 3: "Low" };
   const subtle = "var(--text-subtle, rgba(127,127,127,0.95))";
   const border = "1px solid var(--border-standard, rgba(127,127,127,0.28))";
   const surface = "var(--surface-raised, rgba(127,127,127,0.06))";
@@ -275,7 +300,7 @@ export function apply(ctx: Context) {
         </div>
         <div style={{ display: "flex", gap: 10, fontSize: 12, color: subtle, flexWrap: "wrap" }}>
           <span>{assigneeText(issue)}</span>
-          {issue.priority ? <span>{PRIORITY[issue.priority] || `P${issue.priority}`}</span> : null}
+          {issue.priority != null && issue.priority < 3 ? <span>{PRIORITY[issue.priority] || `P${issue.priority}`}</span> : null}
           {issue.dueDate ? <span>Due {issue.dueDate}</span> : null}
           {issue.archived ? <span>Archived</span> : null}
         </div>
@@ -391,6 +416,10 @@ export function apply(ctx: Context) {
     const [error, setError] = useState("");
     const [tick, setTick] = useState(0);
     const [showAllText, setShowAllText] = useState(false);
+    const [members, setMembers] = useState<Member[]>([]);
+    const [saving, setSaving] = useState("");
+    const [saveMsg, setSaveMsg] = useState("");
+    useEffect(() => { getMembers().then(setMembers, () => {}); }, []);
     useEffect(() => {
       if (!number) return;
       let live = true;
@@ -408,6 +437,26 @@ export function apply(ctx: Context) {
     if (!detail) return <section style={page}><div style={{ color: subtle }}>Loading Atoll task #{number}…</div></section>;
 
     const { issue } = detail;
+    const canEdit = authState === "ok";
+    // Keep every current id (even members missing from the picker list) so an edit never drops one silently.
+    const assigneeIds = issue.assignees.map((a) => a.id).filter((id): id is string => !!id);
+
+    async function save(field: string, body: Record<string, unknown>) {
+      setSaving(field); setSaveMsg("");
+      try {
+        const r = await apiPatch<{ changed: boolean; commented?: boolean }>(`/v1/issues/${number}`, body);
+        issueCache.delete(number);
+        setSaveMsg(r.changed ? (r.commented === false ? "Saved (could not add the history comment)." : "Saved.") : "");
+        setTick((t: number) => t + 1);
+        bump();
+      } catch (err) {
+        setSaveMsg(`Not saved: ${(err as Error).message}`);
+      } finally {
+        setSaving("");
+      }
+    }
+    const control: any = { padding: "3px 6px", border, borderRadius: 6, background: "transparent", color: "inherit", fontSize: 13, maxWidth: "100%" };
+    const statusOptions = detail.columns.length ? detail.columns : [{ key: issue.status, label: issue.statusLabel, color: issue.statusColor }];
     const longText = detail.description.length > 700 && !showAllText;
     return (
       <section style={page}>
@@ -421,16 +470,59 @@ export function apply(ctx: Context) {
         </div>
         <h2 style={{ margin: 0, fontSize: 18, lineHeight: 1.3 }}>{issue.title}</h2>
         <div style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "6px 14px", alignItems: "start", border, borderRadius: 8, background: surface, padding: "10px 12px" }}>
-          <Field label="Status"><span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}><Dot color={issue.statusColor} />{issue.statusLabel}</span></Field>
-          <Field label="Assignee">{assigneeText(issue)}</Field>
-          <Field label="Priority">{issue.priority ? (PRIORITY[issue.priority] || `P${issue.priority}`) : "None"}</Field>
-          <Field label="Due">{issue.dueDate ? fmtDate(issue.dueDate) : "—"}</Field>
+          <Field label="Status">
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Dot color={issue.statusColor} />
+              {canEdit ? (
+                <select value={issue.status} disabled={!!saving} onChange={(e) => void save("status", { status: e.currentTarget.value })} style={control}>
+                  {statusOptions.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+                </select>
+              ) : issue.statusLabel}
+            </span>
+          </Field>
+          <Field label="Assignee">
+            {canEdit && members.length ? (
+              <span style={{ display: "flex", flexWrap: "wrap", gap: 4, alignItems: "center" }}>
+                {assigneeIds.map((id) => {
+                  const m = { name: issue.assignees.find((a) => a.id === id)?.name || members.find((x) => x.id === id)?.name || "Someone" };
+                  return (
+                    <span key={id} style={{ display: "inline-flex", alignItems: "center", gap: 4, border, borderRadius: 999, padding: "0 4px 0 8px" }}>
+                      {m.name}
+                      <button type="button" title={`Remove ${m.name}`} disabled={!!saving} onClick={() => void save("assignee", { assigneeIds: assigneeIds.filter((x) => x !== id) })} style={{ border: "none", background: "transparent", color: "inherit", cursor: "pointer", padding: "0 2px" }}>×</button>
+                    </span>
+                  );
+                })}
+                <select value="" disabled={!!saving} onChange={(e) => { const v = e.currentTarget.value; if (v) void save("assignee", { assigneeIds: [...assigneeIds, v] }); }} style={control}>
+                  <option value="">{assigneeIds.length ? "+ Add" : "Unassigned — assign…"}</option>
+                  {members.filter((m) => !assigneeIds.includes(m.id)).map((m) => <option key={m.id} value={m.id}>{m.name}{m.type === "agent" ? " (agent)" : ""}</option>)}
+                </select>
+              </span>
+            ) : assigneeText(issue)}
+          </Field>
+          <Field label="Priority">
+            {canEdit ? (
+              <select value={String(issue.priority ?? 3)} disabled={!!saving} onChange={(e) => void save("priority", { priority: Number(e.currentTarget.value) })} style={control}>
+                {[0, 1, 2, 3].map((p) => <option key={p} value={String(p)}>{PRIORITY[p]}</option>)}
+              </select>
+            ) : issue.priority != null ? (PRIORITY[issue.priority] || `P${issue.priority}`) : "—"}
+          </Field>
+          <Field label="Due">
+            {canEdit ? (
+              <span style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>
+                <input type="date" value={issue.dueDate ? String(issue.dueDate).slice(0, 10) : ""} disabled={!!saving}
+                  onChange={(e) => { const v = e.currentTarget.value; if (v) void save("due", { dueDate: v }); }} style={control} />
+                {issue.dueDate ? <button type="button" disabled={!!saving} onClick={() => void save("due", { dueDate: null })} style={{ fontSize: 12 }}>Clear</button> : null}
+              </span>
+            ) : issue.dueDate ? fmtDate(issue.dueDate) : "—"}
+          </Field>
           {detail.labels.length ? <Field label="Labels">{detail.labels.join(", ")}</Field> : null}
           {detail.subtasks.total ? <Field label="Subtasks">{detail.subtasks.done} of {detail.subtasks.total} done</Field> : null}
           <Field label="Created">{fmtDate(detail.createdAt)}{detail.creator ? ` by ${detail.creator.name}` : ""}</Field>
           <Field label="Updated">{fmtDate(issue.updatedAt)}</Field>
           {issue.archived ? <Field label="Archived">Yes</Field> : null}
         </div>
+        {saving || saveMsg ? <div style={{ fontSize: 12, color: subtle, marginTop: -6 }}>{saving ? "Saving…" : saveMsg}</div> : null}
+        {canEdit ? <div style={{ fontSize: 11, color: subtle, marginTop: -6 }}>Changes are saved to Atoll right away, with a comment that names you.</div> : null}
         {detail.description ? (
           <div>
             <div style={{ fontSize: 12, color: subtle, marginBottom: 4 }}>Description</div>
