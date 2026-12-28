@@ -1,3 +1,111 @@
+// src/schnorr.ts
+var P = 2n ** 256n - 2n ** 32n - 977n;
+var N = 115792089237316195423570985008687907852837564279074904382605163141518161494337n;
+var G = [55066263022277343669578718895168534326250603453777594175500187360389116729240n, 32670510020758816978083085130507043184471273380659243275938904335757337482424n];
+var mod = (a, m = P) => (a % m + m) % m;
+function pow(b, e, m = P) {
+	let r = 1n;
+	b = mod(b, m);
+	while (e > 0n) {
+		if (e & 1n) r = r * b % m;
+		b = b * b % m;
+		e >>= 1n;
+	}
+	return r;
+}
+var inv = (a) => pow(a, P - 2n);
+function jdbl(p) {
+	if (!p) return null;
+	const [X, Y, Z] = p;
+	if (Y === 0n) return null;
+	const YY = Y * Y % P, S = 4n * X * YY % P, M = 3n * X * X % P;
+	const X3 = mod(M * M - 2n * S);
+	return [
+		X3,
+		mod(M * (S - X3) - 8n * YY * YY),
+		2n * Y * Z % P
+	];
+}
+function jadd(p, q) {
+	if (!p) return q;
+	if (!q) return p;
+	const [X1, Y1, Z1] = p, [X2, Y2, Z2] = q;
+	const Z1Z1 = Z1 * Z1 % P, Z2Z2 = Z2 * Z2 % P;
+	const U1 = X1 * Z2Z2 % P, U2 = X2 * Z1Z1 % P, S1 = Y1 * Z2 % P * Z2Z2 % P, S2 = Y2 * Z1 % P * Z1Z1 % P;
+	if (U1 === U2) return S1 === S2 ? jdbl(p) : null;
+	const H = mod(U2 - U1), R = mod(S2 - S1), HH = H * H % P, HHH = H * HH % P, V = U1 * HH % P;
+	const X3 = mod(R * R - HHH - 2n * V);
+	return [
+		X3,
+		mod(R * (V - X3) - S1 * HHH),
+		Z1 * Z2 % P * H % P
+	];
+}
+function toAffine(p) {
+	if (!p) return null;
+	const zi = inv(p[2]), zi2 = zi * zi % P;
+	return [p[0] * zi2 % P, p[1] * zi2 % P * zi % P];
+}
+function mul(k, p) {
+	let r = null, a = p && [
+		p[0],
+		p[1],
+		1n
+	];
+	while (k > 0n) {
+		if (k & 1n) r = jadd(r, a);
+		a = jdbl(a);
+		k >>= 1n;
+	}
+	return toAffine(r);
+}
+function toHex(b) {
+	return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+function fromHex(h) {
+	const out = new Uint8Array(h.length / 2);
+	for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+	return out;
+}
+var int = (b) => BigInt("0x" + toHex(b));
+var bytes32 = (n) => fromHex(n.toString(16).padStart(64, "0"));
+function concat(...parts) {
+	const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+	let o = 0;
+	for (const p of parts) {
+		out.set(p, o);
+		o += p.length;
+	}
+	return out;
+}
+async function sha256(data) {
+	return new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+}
+async function tagged(tag, ...parts) {
+	const th = await sha256(new TextEncoder().encode(tag));
+	return sha256(concat(th, th, ...parts));
+}
+function generateKey() {
+	for (;;) {
+		const d = int(crypto.getRandomValues(/* @__PURE__ */ new Uint8Array(32)));
+		if (d === 0n || d >= N) continue;
+		return {
+			secret: d,
+			pubkey: toHex(bytes32(mul(d, G)[0]))
+		};
+	}
+}
+async function sign(key, msg) {
+	const Pt = mul(key.secret, G);
+	const d = Pt[1] % 2n === 0n ? key.secret : N - key.secret;
+	const px = bytes32(Pt[0]);
+	const k0 = mod(int(await tagged("BIP0340/nonce", bytes32(d ^ int(await tagged("BIP0340/aux", crypto.getRandomValues(/* @__PURE__ */ new Uint8Array(32))))), px, msg)), N);
+	if (k0 === 0n) throw new Error("bad nonce");
+	const R = mul(k0, G);
+	const k = R[1] % 2n === 0n ? k0 : N - k0;
+	const rx = bytes32(R[0]);
+	return toHex(concat(rx, bytes32(mod(k + mod(int(await tagged("BIP0340/challenge", rx, px, msg)), N) * d, N))));
+}
 // src/index.tsx
 var inject = [
 	"react",
@@ -47,9 +155,87 @@ function apply(ctx) {
 			this.status = status;
 		}
 	}
-	async function api(path) {
-		const token = readStore(TOKEN_KEY);
-		if (!token) throw new ApiError(401, "No Atoll token set");
+	let session = null;
+	let sessionPending = null;
+	let authState = "unknown";
+	let authMessage = "";
+	let loginError = null;
+	let nextLoginAt = 0;
+	let loginDelayMs = 5e3;
+	const CHALLENGE_DOMAIN = "vmg-atoll-proxy/session/v1";
+	async function post(path, body) {
+		const res = await ctx.host.request({
+			url: PROXY + path,
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json"
+			},
+			body: body === void 0 ? void 0 : JSON.stringify(body),
+			timeoutMs: 2e4
+		});
+		let data = null;
+		try {
+			data = JSON.parse(res.body);
+		} catch {}
+		return {
+			status: res.status,
+			data
+		};
+	}
+	async function login() {
+		const prepare = ctx.host.prepareRemoteAgentAuthorization;
+		if (typeof prepare !== "function") throw new ApiError(0, "This Buzz app cannot sign in plugins yet. Update Buzz, or use a token.");
+		const key = generateKey();
+		const authTag = await prepare.call(ctx.host, key.pubkey);
+		const ch = await post("/v1/auth/challenge");
+		if (ch.status !== 200 || typeof ch.data?.challenge !== "string" || !/^[0-9a-f]{64}$/.test(ch.data.challenge) || ch.data.domain !== CHALLENGE_DOMAIN) throw new ApiError(ch.status, "Atoll sign-in is unavailable right now");
+		const signature = await sign(key, await sha256(new TextEncoder().encode(`${CHALLENGE_DOMAIN}:${ch.data.challenge}:${key.pubkey}`)));
+		const out = await post("/v1/auth/session", {
+			agentPubkey: key.pubkey,
+			authTag,
+			challenge: ch.data.challenge,
+			signature
+		});
+		if (out.status === 403) throw new ApiError(403, out.data?.error === "not a member of this Buzz community" ? "Your Buzz account is not a member of the VMG community" : "Atoll sign-in was refused");
+		if (out.status !== 200 || !out.data?.token) throw new ApiError(out.status, "Atoll sign-in failed");
+		session = {
+			token: out.data.token,
+			exp: Date.parse(out.data.expiresAt) || Date.now() + 36e5
+		};
+		return session.token;
+	}
+	async function sessionToken() {
+		if (session && session.exp - Date.now() > 6e4) return session.token;
+		if (loginError && (authState === "denied" || Date.now() < nextLoginAt)) throw loginError;
+		if (!sessionPending) {
+			const wasOk = authState === "ok";
+			sessionPending = login().then((t) => {
+				authState = "ok";
+				authMessage = "";
+				loginError = null;
+				loginDelayMs = 5e3;
+				if (!wasOk) bump();
+				return t;
+			}, (err) => {
+				const e = err instanceof ApiError ? err : new ApiError(0, "Atoll sign-in failed");
+				const changed = authState !== (e.status === 403 ? "denied" : "error");
+				authState = e.status === 403 ? "denied" : "error";
+				authMessage = e.message || "Atoll sign-in failed";
+				loginError = e;
+				nextLoginAt = Date.now() + loginDelayMs;
+				loginDelayMs = Math.min(loginDelayMs * 2, 3e5);
+				if (changed) bump();
+				throw e;
+			}).finally(() => {
+				sessionPending = null;
+			});
+		}
+		return sessionPending;
+	}
+	async function api(path, retried = false) {
+		const manual = readStore(TOKEN_KEY);
+		const token = manual || await sessionToken();
 		const res = await ctx.host.request({
 			url: PROXY + path,
 			method: "GET",
@@ -59,10 +245,18 @@ function apply(ctx) {
 			},
 			timeoutMs: 2e4
 		});
-		if (res.status === 401) throw new ApiError(401, "The Atoll token is not valid");
+		if (res.status === 401 && !manual && !retried) {
+			if (session?.token === token) session = null;
+			return api(path, true);
+		}
+		if (res.status === 401) throw new ApiError(401, manual ? "The Atoll token is not valid" : "Atoll sign-in expired");
 		if (res.status === 404) throw new ApiError(404, "Not found");
 		if (res.status >= 400) throw new ApiError(res.status, `Atoll proxy error ${res.status}`);
-		return JSON.parse(res.body);
+		try {
+			return JSON.parse(res.body);
+		} catch {
+			throw new ApiError(502, "Atoll proxy sent a bad response");
+		}
 	}
 	let projects = [];
 	let orgSlug = "";
@@ -80,7 +274,8 @@ function apply(ctx) {
 		}
 		bump();
 	}
-	if (readStore(TOKEN_KEY)) loadMeta();
+	loadMeta();
+	const ready = () => Boolean(readStore(TOKEN_KEY)) || authState === "ok";
 	const issueCache = /* @__PURE__ */ new Map();
 	function getIssue(number) {
 		const hit = issueCache.get(number);
@@ -200,10 +395,14 @@ function apply(ctx) {
 	}
 	function NeedsToken({ inline }) {
 		if (inline) return null;
+		if (authState === "unknown") return /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: 13,
+			color: subtle
+		} }, "Signing in to Atoll…");
 		return /* @__PURE__ */ React.createElement("div", { style: {
 			fontSize: 13,
 			color: subtle
-		} }, "Set the Atoll access token in Settings → Atoll to see task details.");
+		} }, "Atoll: ", authMessage || metaError || "not connected", ". See Settings → Atoll.");
 	}
 	const KEY_RE = /\b([A-Z][A-Z0-9]{1,5})-(\d{1,7})\b/g;
 	function IssueChip({ text, opener }) {
@@ -243,7 +442,7 @@ function apply(ctx) {
 		id: "atoll-issue-key",
 		title: "Atoll task keys",
 		matches(content) {
-			if (!readStore(TOKEN_KEY)) return [];
+			if (!ready()) return [];
 			const ranges = [];
 			KEY_RE.lastIndex = 0;
 			let m;
@@ -265,7 +464,7 @@ function apply(ctx) {
 	function LinkCard({ url }) {
 		const number = Number(LINK_RE.exec(url)?.[1] || 0);
 		const { issue, error } = useIssue(number);
-		if (!readStore(TOKEN_KEY)) return /* @__PURE__ */ React.createElement(NeedsToken, null);
+		if (!ready()) return /* @__PURE__ */ React.createElement(NeedsToken, null);
 		if (error) return /* @__PURE__ */ React.createElement("div", { style: {
 			fontSize: 13,
 			color: subtle
@@ -297,12 +496,36 @@ function apply(ctx) {
 			await loadMeta();
 			setStatus(metaError ? `Not working: ${metaError}` : `Connected. ${projects.length} projects visible.`);
 		}
+		async function retry() {
+			session = null;
+			issueCache.clear();
+			loginError = null;
+			nextLoginAt = 0;
+			loginDelayMs = 5e3;
+			setStatus("Signing in…");
+			await loadMeta();
+			setStatus("");
+		}
+		const manual = Boolean(readStore(TOKEN_KEY));
+		const signIn = manual ? "Using a manual token." : authState === "ok" ? `Signed in with your Buzz account. ${projects.length} projects visible.` : authState === "unknown" ? "Signing in with your Buzz account…" : `Not connected: ${authMessage || metaError}`;
 		return /* @__PURE__ */ React.createElement("div", { style: {
 			display: "grid",
 			gap: 8,
 			maxWidth: 520,
 			fontFamily: "var(--font-sans)"
-		} }, /* @__PURE__ */ React.createElement("label", { style: { fontSize: 13 } }, "Atoll access token (ask your Buzz admin)", /* @__PURE__ */ React.createElement("input", {
+		} }, /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			gap: 8,
+			alignItems: "center",
+			fontSize: 13
+		} }, /* @__PURE__ */ React.createElement("span", null, signIn), !manual && authState !== "ok" && authState !== "unknown" ? /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			onClick: () => void retry()
+		}, "Try again") : null), /* @__PURE__ */ React.createElement("details", null, /* @__PURE__ */ React.createElement("summary", { style: {
+			fontSize: 12,
+			color: subtle,
+			cursor: "pointer"
+		} }, "Advanced: use an access token instead"), /* @__PURE__ */ React.createElement("label", { style: { fontSize: 13 } }, "Atoll access token (only if your admin gave you one)", /* @__PURE__ */ React.createElement("input", {
 			type: "password",
 			value,
 			onChange: (e) => setValue(e.currentTarget.value),
@@ -336,7 +559,7 @@ function apply(ctx) {
 		}, "Remove") : null, /* @__PURE__ */ React.createElement("span", { style: {
 			fontSize: 12,
 			color: subtle
-		} }, status)));
+		} }, status))));
 	}
 	ctx.settingsCards.register({
 		id: "atoll",
@@ -345,11 +568,11 @@ function apply(ctx) {
 		component: () => /* @__PURE__ */ React.createElement("section", { style: { padding: "var(--space-6, 16px)" } }, /* @__PURE__ */ React.createElement("h2", { style: { marginTop: 0 } }, "Atoll"), /* @__PURE__ */ React.createElement("p", { style: {
 			fontSize: 13,
 			color: subtle
-		} }, "Shows Atoll task chips, link cards and a board page. The token is stored on this device only."), /* @__PURE__ */ React.createElement(TokenForm, null))
+		} }, "Shows Atoll task chips, link cards and a board page. You are signed in automatically with your Buzz account."), /* @__PURE__ */ React.createElement(TokenForm, null))
 	});
 	function BoardPage() {
 		useVersion();
-		const hasToken = Boolean(readStore(TOKEN_KEY));
+		const hasToken = ready();
 		const [projectSlug, setProjectSlug] = useState(readStore(PROJECT_KEY));
 		const [board, setBoard] = useState(null);
 		const [error, setError] = useState("");
@@ -427,7 +650,7 @@ function apply(ctx) {
 			flexDirection: "column",
 			gap: 12
 		};
-		if (!hasToken) return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("h1", { style: { margin: 0 } }, "Atoll"), /* @__PURE__ */ React.createElement("p", { style: { color: subtle } }, "Add the Atoll access token to get started."), /* @__PURE__ */ React.createElement(TokenForm, null));
+		if (!hasToken) return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("h1", { style: { margin: 0 } }, "Atoll"), /* @__PURE__ */ React.createElement("p", { style: { color: subtle } }, "Connecting to Atoll with your Buzz account."), /* @__PURE__ */ React.createElement(TokenForm, null));
 		const columns = (board?.columns || []).filter((c) => showDone || c.key !== "done");
 		return /* @__PURE__ */ React.createElement("section", { style: page }, /* @__PURE__ */ React.createElement("div", { style: {
 			display: "flex",

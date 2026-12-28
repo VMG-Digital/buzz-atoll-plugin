@@ -1,4 +1,5 @@
 import type { Context } from "@buzz/author";
+import { generateKey, sign, sha256 } from "./schnorr";
 
 export const inject = ["react", "pages", "conversation", "settingsCards", "host"];
 
@@ -61,19 +62,97 @@ export function apply(ctx: Context) {
   // API
   class ApiError extends Error { constructor(public status: number, msg: string) { super(msg); } }
 
-  async function api<T>(path: string): Promise<T> {
-    const token = readStore(TOKEN_KEY);
-    if (!token) throw new ApiError(401, "No Atoll token set");
+  // Sign-in. Default: token-free login with the Buzz account (see the proxy's
+  // buzz-auth.mjs). A throwaway key gets an owner proof from Buzz, signs a
+  // one-time challenge, and the proxy returns a short session if the owner is
+  // a member of the VMG Buzz community. A manually pasted token still works.
+  let session: { token: string; exp: number } | null = null;
+  let sessionPending: Promise<string> | null = null;
+  // "unknown" until the first try; "ok"; "denied" (not a member); "error".
+  let authState: "unknown" | "ok" | "denied" | "error" = "unknown";
+  let authMessage = "";
+  // Backoff after a failed sign-in, so chips re-rendering never cause a login loop.
+  let loginError: ApiError | null = null;
+  let nextLoginAt = 0;
+  let loginDelayMs = 5_000;
+  const CHALLENGE_DOMAIN = "vmg-atoll-proxy/session/v1"; // must match the proxy; never taken from the server
+
+  async function post(path: string, body?: unknown) {
+    const res = await ctx.host.request({
+      url: PROXY + path,
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      timeoutMs: 20_000,
+    });
+    let data: any = null;
+    try { data = JSON.parse(res.body); } catch { /* ignore */ }
+    return { status: res.status, data };
+  }
+
+  async function login(): Promise<string> {
+    const prepare = ctx.host.prepareRemoteAgentAuthorization;
+    if (typeof prepare !== "function") throw new ApiError(0, "This Buzz app cannot sign in plugins yet. Update Buzz, or use a token.");
+    const key = generateKey();
+    const authTag = await prepare.call(ctx.host, key.pubkey);
+    const ch = await post("/v1/auth/challenge");
+    if (ch.status !== 200 || typeof ch.data?.challenge !== "string" || !/^[0-9a-f]{64}$/.test(ch.data.challenge) || ch.data.domain !== CHALLENGE_DOMAIN)
+      throw new ApiError(ch.status, "Atoll sign-in is unavailable right now");
+    const msg = await sha256(new TextEncoder().encode(`${CHALLENGE_DOMAIN}:${ch.data.challenge}:${key.pubkey}`));
+    const signature = await sign(key, msg);
+    const out = await post("/v1/auth/session", { agentPubkey: key.pubkey, authTag, challenge: ch.data.challenge, signature });
+    if (out.status === 403) throw new ApiError(403, out.data?.error === "not a member of this Buzz community"
+      ? "Your Buzz account is not a member of the VMG community" : "Atoll sign-in was refused");
+    if (out.status !== 200 || !out.data?.token) throw new ApiError(out.status, "Atoll sign-in failed");
+    session = { token: out.data.token, exp: Date.parse(out.data.expiresAt) || Date.now() + 3600_000 };
+    return session.token;
+  }
+
+  async function sessionToken(): Promise<string> {
+    if (session && session.exp - Date.now() > 60_000) return session.token;
+    // After a failure, wait (denied: until the user clicks "Try again").
+    if (loginError && (authState === "denied" || Date.now() < nextLoginAt)) throw loginError;
+    if (!sessionPending) {
+      const wasOk = authState === "ok";
+      sessionPending = login().then(
+        (t) => {
+          authState = "ok"; authMessage = ""; loginError = null; loginDelayMs = 5_000;
+          if (!wasOk) bump(); // only re-render on a state change
+          return t;
+        },
+        (err) => {
+          const e = err instanceof ApiError ? err : new ApiError(0, "Atoll sign-in failed");
+          const changed = authState !== (e.status === 403 ? "denied" : "error");
+          authState = e.status === 403 ? "denied" : "error";
+          authMessage = e.message || "Atoll sign-in failed";
+          loginError = e;
+          nextLoginAt = Date.now() + loginDelayMs;
+          loginDelayMs = Math.min(loginDelayMs * 2, 5 * 60_000);
+          if (changed) bump();
+          throw e;
+        },
+      ).finally(() => { sessionPending = null; });
+    }
+    return sessionPending;
+  }
+
+  async function api<T>(path: string, retried = false): Promise<T> {
+    const manual = readStore(TOKEN_KEY);
+    const token = manual || await sessionToken();
     const res = await ctx.host.request({
       url: PROXY + path,
       method: "GET",
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
       timeoutMs: 20_000,
     });
-    if (res.status === 401) throw new ApiError(401, "The Atoll token is not valid");
+    if (res.status === 401 && !manual && !retried) {
+      if (session?.token === token) session = null; // don't wipe a newer session
+      return api<T>(path, true);
+    }
+    if (res.status === 401) throw new ApiError(401, manual ? "The Atoll token is not valid" : "Atoll sign-in expired");
     if (res.status === 404) throw new ApiError(404, "Not found");
     if (res.status >= 400) throw new ApiError(res.status, `Atoll proxy error ${res.status}`);
-    return JSON.parse(res.body) as T;
+    try { return JSON.parse(res.body) as T; } catch { throw new ApiError(502, "Atoll proxy sent a bad response"); }
   }
 
   // Meta: project list, used for key prefixes and the board picker.
@@ -93,7 +172,9 @@ export function apply(ctx: Context) {
     }
     bump();
   }
-  if (readStore(TOKEN_KEY)) void loadMeta();
+  void loadMeta();
+  // Ready to show Atoll data: a manual token, or a working Buzz sign-in.
+  const ready = () => Boolean(readStore(TOKEN_KEY)) || authState === "ok";
 
   // Issue cache shared by chips, cards and the board.
   const issueCache = new Map<number, { at: number; promise: Promise<Issue | null>; value?: Issue | null }>();
@@ -193,7 +274,8 @@ export function apply(ctx: Context) {
 
   function NeedsToken({ inline }: { inline?: boolean }) {
     if (inline) return null;
-    return <div style={{ fontSize: 13, color: subtle }}>Set the Atoll access token in Settings → Atoll to see task details.</div>;
+    if (authState === "unknown") return <div style={{ fontSize: 13, color: subtle }}>Signing in to Atoll…</div>;
+    return <div style={{ fontSize: 13, color: subtle }}>Atoll: {authMessage || metaError || "not connected"}. See Settings → Atoll.</div>;
   }
 
   // -------------------------------------------------------------------------
@@ -235,7 +317,7 @@ export function apply(ctx: Context) {
     id: "atoll-issue-key",
     title: "Atoll task keys",
     matches(content) {
-      if (!readStore(TOKEN_KEY)) return [];
+      if (!ready()) return [];
       const ranges: { start: number; end: number }[] = [];
       KEY_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
@@ -254,7 +336,7 @@ export function apply(ctx: Context) {
   function LinkCard({ url }: { url: string }) {
     const number = Number(LINK_RE.exec(url)?.[1] || 0);
     const { issue, error } = useIssue(number);
-    if (!readStore(TOKEN_KEY)) return <NeedsToken />;
+    if (!ready()) return <NeedsToken />;
     if (error) return <div style={{ fontSize: 13, color: subtle }}>Atoll: {error}</div>;
     if (issue === null) return <div style={{ fontSize: 13, color: subtle }}>Atoll task #{number} was not found.</div>;
     if (!issue) return <div style={{ fontSize: 13, color: subtle }}>Loading Atoll task #{number}…</div>;
@@ -281,10 +363,27 @@ export function apply(ctx: Context) {
       await loadMeta();
       setStatus(metaError ? `Not working: ${metaError}` : `Connected. ${projects.length} projects visible.`);
     }
+    async function retry() {
+      session = null; issueCache.clear(); loginError = null; nextLoginAt = 0; loginDelayMs = 5_000;
+      setStatus("Signing in…");
+      await loadMeta();
+      setStatus("");
+    }
+    const manual = Boolean(readStore(TOKEN_KEY));
+    const signIn = manual ? "Using a manual token."
+      : authState === "ok" ? `Signed in with your Buzz account. ${projects.length} projects visible.`
+      : authState === "unknown" ? "Signing in with your Buzz account…"
+      : `Not connected: ${authMessage || metaError}`;
     return (
       <div style={{ display: "grid", gap: 8, maxWidth: 520, fontFamily: "var(--font-sans)" }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+          <span>{signIn}</span>
+          {!manual && authState !== "ok" && authState !== "unknown" ? <button type="button" onClick={() => void retry()}>Try again</button> : null}
+        </div>
+        <details>
+        <summary style={{ fontSize: 12, color: subtle, cursor: "pointer" }}>Advanced: use an access token instead</summary>
         <label style={{ fontSize: 13 }}>
-          Atoll access token (ask your Buzz admin)
+          Atoll access token (only if your admin gave you one)
           <input
             type="password"
             value={value}
@@ -300,6 +399,7 @@ export function apply(ctx: Context) {
           ) : null}
           <span style={{ fontSize: 12, color: subtle }}>{status}</span>
         </div>
+        </details>
       </div>
     );
   }
@@ -311,7 +411,7 @@ export function apply(ctx: Context) {
     component: () => (
       <section style={{ padding: "var(--space-6, 16px)" }}>
         <h2 style={{ marginTop: 0 }}>Atoll</h2>
-        <p style={{ fontSize: 13, color: subtle }}>Shows Atoll task chips, link cards and a board page. The token is stored on this device only.</p>
+        <p style={{ fontSize: 13, color: subtle }}>Shows Atoll task chips, link cards and a board page. You are signed in automatically with your Buzz account.</p>
         <TokenForm />
       </section>
     ),
@@ -321,7 +421,7 @@ export function apply(ctx: Context) {
   // Board page
   function BoardPage() {
     useVersion();
-    const hasToken = Boolean(readStore(TOKEN_KEY));
+    const hasToken = ready();
     const [projectSlug, setProjectSlug] = useState(readStore(PROJECT_KEY));
     const [board, setBoard] = useState<Board | null>(null);
     const [error, setError] = useState("");
@@ -379,7 +479,7 @@ export function apply(ctx: Context) {
       return (
         <section style={page}>
           <h1 style={{ margin: 0 }}>Atoll</h1>
-          <p style={{ color: subtle }}>Add the Atoll access token to get started.</p>
+          <p style={{ color: subtle }}>Connecting to Atoll with your Buzz account.</p>
           <TokenForm />
         </section>
       );
