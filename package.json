@@ -8,11 +8,21 @@
   },
   "scripts": {
     "build": "tsc && vite build",
-    "check": "tsc"
+    "check": "tsc",
+    "test": "vitest run --maxWorkers=2",
+    "preview:me": "vite --config vite.preview.config.ts"
   },
   "devDependencies": {
     "@buzz/author": "file:vendor/buzz-author-0.0.0-preview.1-89e2d15.tgz",
+    "@testing-library/dom": "10.4.2",
+    "@testing-library/react": "16.3.3",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "jsdom": "31.3.0",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
     "typescript": "7.0.2",
-    "vite": "8.2.2"
+    "vite": "8.2.2",
+    "vitest": "5.1.2"
   }
 }
