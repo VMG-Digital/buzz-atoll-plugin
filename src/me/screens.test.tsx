@@ -130,7 +130,7 @@ describe("settings", () => {
     const world = await settings();
     expect(text()).toContain("Connected as Robin Vale");
     expect(text()).toContain("Example Studio. Your changes show in Atoll under your name, with “via Buzz”.");
-    expect(text()).toContain("Your code ends on 29 Mar 2027.");
+    expect(text()).toContain("Your code ends on 28 Jan 2027.");
     await click(button("Disconnect"));
     expect(screen.getByRole("heading", { name: "Disconnect Atoll?" })).toBeTruthy();
     expect(text()).toContain("Buzz deletes your code from this computer and hides your decisions and task details.");

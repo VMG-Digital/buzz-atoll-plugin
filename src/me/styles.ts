@@ -1,6 +1,6 @@
 // Every selector stays under .atoll-me, so nothing leaks into Buzz.
 export const styles = `
-.atoll-me{--am-text:var(--text-standard,CanvasText);--am-subtle:var(--text-subtle,#737373);--am-line:var(--border-standard,rgba(127,127,127,.28));--am-fill:var(--surface-inset,rgba(127,127,127,.12));--am-radius:var(--radius-panel,8px);color:var(--am-text);font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;min-width:0;overflow-wrap:anywhere}
+.atoll-me{--am-text:var(--text-standard,CanvasText);--am-subtle:var(--text-subtle,#737373);--am-line:var(--border-standard,rgba(127,127,127,.28));--am-fill:var(--surface-inset,rgba(127,127,127,.12));--am-radius:8px;color:var(--am-text);font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;min-width:0;overflow-wrap:anywhere}
 .atoll-me *{box-sizing:border-box}
 .atoll-me.page{height:100%;overflow-y:auto;padding:18px 16px}
 .atoll-me .stack{display:flex;flex-direction:column;gap:12px;min-width:0;max-width:640px}

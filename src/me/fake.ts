@@ -160,7 +160,7 @@ export function createFake(React: typeof ReactTypes, options: { code?: "saved" |
       member: { id: person.id, name: person.name },
       organization: { id: "o-example", name: "Example Studio", slug: "example" },
       actions: [...control.actions],
-      expiresAt: new Date(2027, 2, 29, 12).toISOString(),
+      expiresAt: new Date(2027, 0, 28, 12).toISOString(),
     };
   }
 
