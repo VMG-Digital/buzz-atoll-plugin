@@ -218,10 +218,182 @@ describe("connection", () => {
     world.control.fail("task", "access");
     const release = world.control.hold("task");
     const late = world.session.openTask(211);
+    await flush();
+    expect(world.control.callsOf("task")).toContainEqual([211]);
     await world.session.entryResult("saved");
     release();
     await late;
     expect(world.state().phase).toBe("connected");
+  });
+});
+
+describe("a code replaced in Buzz's settings", () => {
+  it("drops the earlier person's data when a view checks, without an entry result", async () => {
+    const world = await onDecision();
+    const { epoch } = world.state();
+    world.control.person = "kim";
+    await world.session.check();
+    expect(world.state()).toMatchObject({ phase: "connected", me: { member: { name: "Kim Sand" } } });
+    expect(world.state().epoch).toBeGreaterThan(epoch);
+    expect(world.state().tasks).toEqual({});
+    expect(world.state().answers).toEqual({});
+    expect(world.state().assigned.items?.map((t) => t.key)).toEqual(["EX-220"]);
+    expect(world.state().decisions.items?.map((d) => d.id)).toEqual(["d-230"]);
+  });
+
+  it("treats the same member in another organization as another person", async () => {
+    const world = await onDecision();
+    const me = world.client.me;
+    world.client.me = async () => ({ ...(await me()), organization: { id: "o-other", name: "Other", slug: "other" } });
+    await world.session.check();
+    expect(world.state().me?.organization.id).toBe("o-other");
+    expect(world.state().tasks).toEqual({});
+    expect(world.state().answers).toEqual({});
+  });
+
+  it("keeps drafts and lists for the same person", async () => {
+    const world = await onDecision();
+    world.session.choose("d-214", "q1", { other: true });
+    world.session.describe("d-214", "q1", "Each Friday");
+    const before = world.state();
+    const phases: string[] = [];
+    world.session.subscribe(() => phases.push(world.state().phase));
+    await world.session.check();
+    const after = world.state();
+    expect(world.control.callsOf("me")).toHaveLength(2);
+    expect(after.epoch).toBe(before.epoch);
+    expect(after.tasks).toBe(before.tasks);
+    expect(after.answers).toBe(before.answers);
+    expect(after.decisions).toBe(before.decisions);
+    expect(after.assigned).toBe(before.assigned);
+    expect(new Set(phases)).toEqual(new Set(["connected"]));
+  });
+
+  it("takes a removed permission into use", async () => {
+    const world = await onDecision();
+    world.control.actions = ["read"];
+    await world.session.check();
+    expect(world.state().me?.actions).toEqual(["read"]);
+    expect(canEdit(world.state(), 207)).toBe(false);
+    await world.session.changeTask(207, { priority: 0 });
+    world.session.choose("d-214", "q1", { value: "daily" });
+    await world.session.send("d-214");
+    expect(world.control.callsOf("updateTask")).toEqual([]);
+    expect(world.control.callsOf("answer")).toEqual([]);
+  });
+
+  it.each(["access", "forbidden"] as const)("drops all data when the new code is refused (%s)", async (kind) => {
+    const world = await onDecision();
+    world.control.fail("me", kind);
+    await world.session.check();
+    expect(world.state().phase).toBe("access_removed");
+    expectNoData(world);
+  });
+
+  it.each(["offline", "unknown"] as const)("goes offline and blocks writes when me() gets no answer (%s)", async (kind) => {
+    const world = await onDecision();
+    world.control.fail("me", kind);
+    await world.session.check();
+    expect(world.state().phase).toBe("offline");
+    expect(world.state().assigned.items).toHaveLength(4);
+    await world.session.changeTask(207, { priority: 0 });
+    expect(world.control.callsOf("updateTask")).toEqual([]);
+  });
+
+  it("also checks while offline", async () => {
+    const world = await onDecision();
+    world.control.fail("assigned", "offline");
+    await world.session.reload();
+    expect(world.state().phase).toBe("offline");
+    world.control.person = "kim";
+    await world.session.check();
+    expect(world.state().me?.member.name).toBe("Kim Sand");
+    expect(world.state().tasks).toEqual({});
+  });
+
+  const writes: [string, "updateTask" | "answer", (w: World) => Promise<void>, (w: World) => Promise<unknown>][] = [
+    ["changeTask", "updateTask", async () => {}, (w) => w.session.changeTask(207, { priority: 0 })],
+    ["checkTask", "updateTask",
+      async (w) => { w.control.fail("updateTask", "unknown"); await w.session.changeTask(207, { priority: 0 }); },
+      (w) => w.session.checkTask(207, "priority")],
+    ["retryTask", "updateTask",
+      async (w) => { w.control.fail("updateTask", "changed"); await w.session.changeTask(207, { priority: 0 }); },
+      (w) => w.session.retryTask(207, "priority")],
+    ["send", "answer",
+      async (w) => { w.session.choose("d-214", "q1", { value: "daily" }); },
+      (w) => w.session.send("d-214")],
+    ["checkAnswer", "answer",
+      async (w) => {
+        w.session.choose("d-214", "q1", { value: "daily" });
+        w.control.fail("answer", "unknown");
+        await w.session.send("d-214");
+      },
+      (w) => w.session.checkAnswer("d-214")],
+  ];
+  it.each(writes)("does not start %s while the check runs", async (_name, method, prepare, run) => {
+    const world = await onDecision();
+    await prepare(world);
+    const calls = world.control.callsOf(method).length;
+    const release = world.control.hold("me");
+    world.control.person = "kim";
+    const checked = world.session.check();
+    await run(world); // Buzz has not yet said that there is a code.
+    await flush();
+    await run(world); // Atoll has not yet said whose it is.
+    expect(world.control.callsOf(method)).toHaveLength(calls);
+    release();
+    await checked;
+    expect(world.control.callsOf(method)).toHaveLength(calls);
+  });
+
+  it("allows writes again after the check", async () => {
+    const world = await onDecision();
+    await world.session.check();
+    await world.session.changeTask(207, { priority: 0 });
+    expect(world.control.callsOf("updateTask")).toHaveLength(1);
+  });
+
+  it("loads an opened view only after the check has settled", async () => {
+    const world = await connected();
+    const release = world.control.hold("me");
+    const checked = world.session.check();
+    const opened = [world.session.openTask(211), world.session.openDecision("d-214")];
+    await flush();
+    expect(world.control.callsOf("task")).toEqual([[207]]);
+    expect(world.control.callsOf("decision")).toEqual([]);
+    release();
+    await Promise.all([checked, ...opened]);
+    expect(world.state().tasks[211].detail?.task.key).toBe("EX-211");
+    expect(world.state().answers["d-214"].detail?.decision.id).toBe("d-214");
+  });
+
+  it("loads nothing for a view opened for the earlier person", async () => {
+    const world = await connected();
+    world.control.person = "kim";
+    const checked = world.session.check();
+    await Promise.all([checked, world.session.openTask(211), world.session.openDecision("d-214")]);
+    expect(world.control.callsOf("task")).toEqual([[207]]);
+    expect(world.control.callsOf("decision")).toEqual([]);
+    expect(world.state().tasks).toEqual({});
+    expect(world.state().answers).toEqual({});
+  });
+
+  it("keeps one check in flight", async () => {
+    const world = await connected();
+    await Promise.all([world.session.check(), world.session.check()]);
+    expect(world.control.callsOf("me")).toHaveLength(2);
+  });
+
+  it("drops the reply of a check that a disconnect overtook", async () => {
+    const world = await connected();
+    const release = world.control.hold("me");
+    const checked = world.session.check();
+    await flush();
+    await world.session.disconnect();
+    release();
+    await checked;
+    expect(world.state().phase).toBe("not_connected");
+    expectNoData(world);
   });
 });
 
@@ -387,6 +559,36 @@ describe("task changes", () => {
     expect(world.control.callsOf("updateTask")).toHaveLength(1);
   });
 
+  it("never says saved for a change Atoll refused, even when the value matches", async () => {
+    const world = await connected();
+    world.control.fail("updateTask", "forbidden");
+    world.control.task(207).task.priority = 0;
+    await world.session.changeTask(207, { priority: 0 });
+    expect(world.state().tasks[207].detail?.task.priority).toBe(0);
+    expect(world.state().tasks[207].saves.priority?.status).toBe("forbidden");
+  });
+
+  it.each(["changed", "not_found"] as const)("keeps a refused change (%s) not saved when the value matches, with no retry", async (kind) => {
+    const world = await connected();
+    world.control.fail("updateTask", kind);
+    world.control.task(207).task.priority = 0;
+    await world.session.changeTask(207, { priority: 0 });
+    expect(world.state().tasks[207].saves.priority).toMatchObject({ status: "failed", checked: true, same: true });
+    await world.session.retryTask(207, "priority");
+    expect(world.control.callsOf("updateTask")).toHaveLength(1);
+  });
+
+  it("does not check an unknown change again once edit permission is gone", async () => {
+    const world = await connected();
+    world.control.fail("updateTask", "unknown");
+    await world.session.changeTask(207, { priority: 0 });
+    world.control.actions = ["read"];
+    await world.session.check();
+    await world.session.checkTask(207, "priority");
+    expect(world.control.callsOf("updateTask")).toHaveLength(1);
+    expect(world.state().tasks[207].saves.priority?.status).toBe("unknown");
+  });
+
   it.each(["action", "task"])("writes nothing without permission (%s)", async (missing) => {
     const world = setup();
     if (missing === "action") world.control.actions = ["read"];
@@ -492,6 +694,18 @@ describe("decisions", () => {
     const sent = ["d-214", 1, [{ questionId: "q1", value: "weekly" }], "key-1"];
     expect(world.control.callsOf("answer")).toEqual([sent, sent, sent]);
     expect(world.state().answers["d-214"].send?.status).toBe("sent");
+  });
+
+  it("does not send an unknown answer again once answer_asks is gone", async () => {
+    const world = await onDecision();
+    world.control.fail("answer", "unknown");
+    world.session.choose("d-214", "q1", { value: "weekly" });
+    await world.session.send("d-214");
+    world.control.actions = ["read", "edit_tasks"];
+    await world.session.check();
+    await world.session.checkAnswer("d-214");
+    expect(world.control.callsOf("answer")).toHaveLength(1);
+    expect(world.state().answers["d-214"].send?.status).toBe("unknown");
   });
 
   it("keeps the choice when Atoll did not take the answer", async () => {

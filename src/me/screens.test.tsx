@@ -368,6 +368,41 @@ describe("task", () => {
     expect(text()).not.toContain("Changes save at once");
   });
 
+  async function pickDue(world: World, kind: "changed" | "forbidden") {
+    world.control.fail("updateTask", kind);
+    world.control.task(207).task.dueDate = "2027-01-02";
+    fireEvent.pointerDown(field("Due date"));
+    fireEvent.change(field("Due date"), { target: { value: "2027-01-02" } });
+    await settle();
+  }
+
+  it("says not saved, with no retry, when the task already has the value", async () => {
+    const world = await taskView();
+    await pickDue(world, "changed");
+    expect(text()).toContain("Not saved. The task already has this value.");
+    expect(text()).not.toContain("✓ Saved");
+    expect(screen.queryByRole("button", { name: /^Try/ })).toBeNull();
+  });
+
+  it("keeps the refusal message when a refused change already has the value", async () => {
+    const world = await taskView();
+    await pickDue(world, "forbidden");
+    expect(text()).toContain("Not saved. You can read this task but not change it.");
+    expect(text()).not.toContain("✓ Saved");
+  });
+
+  it("drops Check again for an unknown change once edit permission is gone", async () => {
+    const world = await taskView();
+    world.control.fail("updateTask", "unknown");
+    fireEvent.change(field("Priority"), { target: { value: "0" } });
+    await settle();
+    world.control.actions = ["read"];
+    await click(button("Refresh"));
+    expect(text()).toContain("PriorityUrgentWe do not know if this was saved.");
+    expect(screen.getByRole("link", { name: "Open in Atoll ↗" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
   it.each(["action", "task"])("shows text only without permission (%s)", async (missing) => {
     const world = setup();
     if (missing === "action") world.control.actions = ["read"];
@@ -474,6 +509,19 @@ describe("decision", () => {
     expect(text()).toContain("✓ Answer sent");
   });
 
+  it("drops Check again for an unknown answer once answer_asks is gone", async () => {
+    const world = await question();
+    world.control.fail("answer", "unknown");
+    await click(radio(/Each Monday/));
+    await click(button("Send answer"));
+    world.control.actions = ["read"];
+    await act(async () => { await world.session.check(); });
+    expect(text()).toContain("We do not know if your answer was sent.");
+    expect(text()).toContain("Your answerEach Monday");
+    expect(screen.getByRole("link", { name: "Open in Atoll ↗" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+  });
+
   it.each([["d-198", "You can approve only in Atoll."], ["d-176", "This question takes more than one choice."]])(
     "has no answer form for %s, also when opened directly",
     async (id, hint) => {
@@ -488,6 +536,52 @@ describe("decision", () => {
       expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
     },
   );
+});
+
+describe("a code replaced in Buzz's settings", () => {
+  it("shows only the new person's task list when a task is opened", async () => {
+    const world = await page();
+    await click(screen.getByRole("tab", { name: "Assigned to me 4" }));
+    world.control.person = "kim";
+    await click(button(/EX-207/));
+    expect(screen.getByRole("tab", { name: "Assigned to me 1" })).toBeTruthy();
+    expect(text()).not.toContain("Write the text for the start page");
+    expect(world.control.callsOf("task")).toEqual([]);
+  });
+
+  it("shows a task view as the new person", async () => {
+    const world = await taskView();
+    cleanup();
+    world.control.person = "kim";
+    await taskView(world);
+    expect(text()).toContain("Changes save at once, as Kim Sand via Buzz.");
+  });
+
+  it("disables writes while it checks, and does not blank the screen", async () => {
+    const world = await taskView();
+    cleanup();
+    const release = world.control.hold("me");
+    await taskView(world);
+    expect(screen.getByRole("heading", { name: "Write the text for the start page" })).toBeTruthy();
+    for (const name of ["Status", "Add assignee", "Priority", "Due date"]) expect(field(name).disabled, name).toBe(true);
+    expect(world.control.callsOf("task")).toHaveLength(1);
+    release();
+    await settle();
+    expect(field("Status").disabled).toBe(false);
+    expect(world.control.callsOf("task")).toHaveLength(2);
+  });
+
+  it("disables Send answer while it checks", async () => {
+    const world = await question();
+    await click(radio(/Each Monday/));
+    const release = world.control.hold("me");
+    await act(async () => { void world.session.check(); });
+    expect(button("Send answer").disabled).toBe(true);
+    release();
+    await settle();
+    expect(button("Send answer").disabled).toBe(false);
+    expect(radio(/Each Monday/).checked).toBe(true);
+  });
 });
 
 describe("text from Atoll", () => {
@@ -524,6 +618,56 @@ describe("text from Atoll", () => {
     await page(world);
     for (const link of within(document.body).getAllByRole("link")) expect(link.getAttribute("href")).toMatch(/^https:/);
     expect(screen.getAllByRole("link", { name: "Open in Atoll ↗" })).toHaveLength(1);
+  });
+});
+
+describe("links", () => {
+  const bad = [
+    ["another host", "https://example.com/issues/198"],
+    ["a longer host", "https://atollhq.com.example.com/issues/198"],
+    ["a user before the host", "https://someone@atollhq.com/issues/198"],
+    ["a host used as user name", "https://atollhq.com@example.com/issues/198"],
+    ["a password", "https://:secret@atollhq.com/issues/198"],
+    ["another port", "https://atollhq.com:8443/issues/198"],
+    ["another subdomain", "https://files.atollhq.com/issues/198"],
+    ["http", "http://atollhq.com/issues/198"],
+    ["javascript", "javascript:alert(1)"],
+    ["nothing", ""],
+    ["no scheme", "atollhq.com/issues/198"],
+  ];
+  const atollLinks = () => screen.queryAllByRole("link", { name: "Open in Atoll ↗" });
+
+  it.each(bad)("shows no link for %s", async (_name, url) => {
+    const world = setup();
+    world.control.decision("d-198").decision.url = url;
+    world.control.task(207).task.url = url;
+    await page(world);
+    expect(atollLinks()).toHaveLength(1); // only d-176 is left
+    cleanup();
+    await taskView(world);
+    expect(atollLinks()).toHaveLength(0);
+  });
+
+  it("opens an address at www.atollhq.com", async () => {
+    const world = setup();
+    world.control.task(207).task.url = "https://www.atollhq.com/issues/207";
+    await taskView(world);
+    await click(atollLinks()[0]);
+    expect(world.opened).toEqual(["https://www.atollhq.com/issues/207"]);
+  });
+
+  it("checks the address for access codes too", async () => {
+    const world = setup({ code: "missing" });
+    const screens = createScreens(React, {
+      session: world.session,
+      client: world.client,
+      connection: world.connection,
+      openUrl: () => {},
+      now: () => FAKE_NOW,
+      codesUrl: "https://example.com/codes",
+    });
+    await show(<screens.ConnectView />);
+    expect(screen.queryByRole("link")).toBeNull();
   });
 });
 

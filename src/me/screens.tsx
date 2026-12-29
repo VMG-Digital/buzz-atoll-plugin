@@ -29,6 +29,18 @@ export type ScreenDeps = {
 
 type Children = { children?: ReactTypes.ReactNode };
 
+const LINK_ORIGINS = ["https://atollhq.com", "https://www.atollhq.com"];
+
+/** The address to link and open, or null when it is not one of Atoll's own. */
+function atollUrl(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return LINK_ORIGINS.includes(url.origin) && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 const PRIORITY = ["Urgent", "High", "Medium", "Low"];
 const FIELD_NOUN: Record<Field, string> = { status: "status", assignee: "assignees", priority: "priority", due: "date" };
 
@@ -57,15 +69,16 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
   }
 
   function Out({ url, className, children }: Children & { url: string; className: string }) {
-    // Never follow a javascript: or other odd address that came with the data.
-    if (!/^https:\/\//i.test(url)) return null;
+    // An address can come with the data: only Atoll's own is shown or opened.
+    const href = atollUrl(url);
+    if (!href) return null;
     return (
       <a
         className={className}
-        href={url}
+        href={href}
         target="_blank"
         rel="noreferrer"
-        onClick={(e) => { e.preventDefault(); deps.openUrl(url); }}
+        onClick={(e) => { e.preventDefault(); deps.openUrl(href); }}
       >
         {children} ↗
       </a>
@@ -362,7 +375,7 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
     return "Try again";
   }
 
-  function Result({ number, field, save, detail, blocked }: { number: number; field: Field; save?: Save; detail: TaskDetail; blocked: boolean }) {
+  function Result({ number, field, save, detail, blocked, editable }: { number: number; field: Field; save?: Save; detail: TaskDetail; blocked: boolean; editable: boolean }) {
     return (
       <div aria-live="polite">
         {save?.status === "saving" ? <div className="msg sub">Saving…</div> : null}
@@ -370,16 +383,21 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
         {save?.status === "unknown" ? (
           <>
             <div className="msg"><b>We do not know if this was saved.</b> Atoll did not answer in time.</div>
-            <button type="button" className="btn sm" disabled={blocked} onClick={() => void session.checkTask(number, field)}>Check again</button>
+            {editable ? (
+              <button type="button" className="btn sm" disabled={blocked} onClick={() => void session.checkTask(number, field)}>Check again</button>
+            ) : null}
           </>
         ) : null}
-        {save?.status === "failed" ? (
+        {save?.status === "failed" && save.same ? (
+          <div className="msg err"><b>Not saved.</b> The task already has this value.</div>
+        ) : null}
+        {save?.status === "failed" && !save.same ? (
           <>
             <div className="msg err">
               <b>Not saved.</b>
               {save.checked ? ` We checked in Atoll: ${valueText(detail, field)}.` : ""}
             </div>
-            <button type="button" className="btn sm" disabled={blocked} onClick={() => void session.retryTask(number, field)}>
+            <button type="button" className="btn sm" disabled={blocked || !editable} onClick={() => void session.retryTask(number, field)}>
               {retryText(detail, field, save.change)}
             </button>
           </>
@@ -396,7 +414,7 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
     const editable = canEdit(state, number);
     const offline = state.phase !== "connected";
     const busy = Object.values(saves).some((s) => s.status === "saving");
-    const blocked = offline || busy;
+    const blocked = offline || state.verifying || busy;
     const disabled = (field: Field) => blocked || saves[field]?.status === "unknown";
     // While a change is open, the field shows the chosen value.
     const shown = (field: Field) => {
@@ -404,7 +422,7 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
       return save && (save.status === "saving" || save.status === "unknown") ? withChange(detail, save.change).task : detail.task;
     };
     const result = (field: Field) => (
-      <Result number={number} field={field} save={saves[field]} detail={detail} blocked={blocked || !editable} />
+      <Result number={number} field={field} save={saves[field]} detail={detail} blocked={blocked} editable={editable} />
     );
     const change = (next: TaskChange) => void session.changeTask(number, next);
 
@@ -479,7 +497,9 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
     const state = useSession();
     const entry = state.tasks[number];
     const connected = Boolean(state.me);
-    useEffect(() => { if (connected) void session.openTask(number); }, [number, connected, state.epoch]);
+    // The check starts first (this effect runs before the parent's), so the task loads after it.
+    const open = () => { void session.check(); void session.openTask(number); };
+    useEffect(() => { if (connected) open(); }, [number, connected, state.epoch]);
     const retry = async () => { await session.reload(); await session.loadTask(number); };
     const detail = entry?.detail;
 
@@ -499,7 +519,7 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
             <b>{task.key}</b>
             <span>· {task.project.name}</span>
             <span className="push row">
-              <button type="button" className="btn sm" onClick={() => void session.openTask(number)}>Refresh</button>
+              <button type="button" className="btn sm" onClick={open}>Refresh</button>
               <Out url={task.url} className="lnk">Open in Atoll</Out>
             </span>
           </div>
@@ -601,7 +621,7 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
           <QuestionFields key={q.id} id={id} question={q} entry={entry} disabled={sending} name={`${uid}-${q.id}`} />
         ))}
         <div className="row">
-          <button type="button" className="btn main" disabled={!ready || sending || offline || entry.loading} onClick={() => void session.send(id)}>
+          <button type="button" className="btn main" disabled={!ready || sending || offline || state.verifying || entry.loading} onClick={() => void session.send(id)}>
             {sending ? "Sending…" : "Send answer"}
           </button>
           {ready ? null : <span className="hint">{unpicked ? "Choose an answer first." : "Describe your answer first."}</span>}
@@ -635,7 +655,7 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
     const state = useSession();
     const entry = state.answers[id];
     const connected = Boolean(state.me);
-    useEffect(() => { if (connected) void session.openDecision(id); }, [id, connected, state.epoch]);
+    useEffect(() => { if (connected) { void session.check(); void session.openDecision(id); } }, [id, connected, state.epoch]);
     const retry = async () => { await session.reload(); await session.loadDecision(id); };
     const detail = entry?.detail;
     const send = entry?.send;
@@ -687,9 +707,13 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
             {head()}
             <div className="note warn" role="status">
               <b>We do not know if your answer was sent.</b> Atoll did not answer in time. Check before you send it again.
-              <br />
-              <button type="button" className="btn sm" disabled={send.status === "sending" || state.phase !== "connected"}
-                onClick={() => void session.checkAnswer(id)}>Check again</button>
+              {canAnswer(state) ? (
+                <>
+                  <br />
+                  <button type="button" className="btn sm" disabled={send.status === "sending" || state.phase !== "connected" || state.verifying}
+                    onClick={() => void session.checkAnswer(id)}>Check again</button>
+                </>
+              ) : null}
             </div>
             <div className="note pre"><span className="sub">Your answer</span><br />{send.text}</div>
           </>

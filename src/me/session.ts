@@ -27,6 +27,8 @@ export type Save = {
   before: string[];
   /** After a failure: the task was read again from Atoll. */
   checked: boolean;
+  /** Failed, but the task already has the wanted value: nothing to try again. */
+  same?: boolean;
 };
 
 export type TaskState = {
@@ -74,6 +76,8 @@ export type SessionState = {
   tasks: Record<number, TaskState>;
   answers: Record<string, DecisionState>;
   refreshing: boolean;
+  /** A check asks whose code Buzz has now. No write starts meanwhile. */
+  verifying: boolean;
   codeUnreadable: boolean;
   entryFailed: boolean;
   disconnecting: boolean;
@@ -91,11 +95,14 @@ const emptyData = () => ({
   tasks: {},
   answers: {},
   refreshing: false,
+  verifying: false,
   codeUnreadable: false,
   entryFailed: false,
   disconnecting: false,
   disconnectFailed: false,
 });
+
+const samePerson = (a: Me, b: Me) => a.member.id === b.member.id && a.organization.id === b.organization.id;
 
 const kindOf = (error: unknown): ClientErrorKind => (error instanceof ClientError ? error.kind : "unknown");
 
@@ -274,10 +281,31 @@ export function createSession(deps: {
     await Promise.all([loadDecisions(), loadAssigned()]);
   }
 
+  /** The code can be replaced in Buzz's settings at any time: ask whose it is now. */
+  async function verify(had: Me): Promise<void> {
+    const gen = generation;
+    let me: Me;
+    try {
+      me = await client.me();
+    } catch (error) {
+      if (gen !== generation) return;
+      const kind = readFailed(error);
+      if (kind === "forbidden") dropAll("access_removed");
+      else if (kind !== "access") goOffline();
+      return;
+    }
+    if (gen !== generation) return;
+    // Another person's code: nothing of the earlier one may stay.
+    if (!samePerson(me, had)) return connect();
+    set({ me });
+  }
+
   /** Ask Buzz whether there is a code. Views call this when they open. */
   function check(): Promise<void> {
     checking ??= (async () => {
       const gen = generation;
+      // Set before the first wait, so no write slips in.
+      if (state.me) set({ verifying: true });
       let status: "saved" | "missing" | "unreadable" | null = null;
       try { status = await connection.status(); } catch { /* not known */ }
       if (gen !== generation) return;
@@ -291,9 +319,13 @@ export function createSession(deps: {
         if (state.codeUnreadable !== unreadable) set({ codeUnreadable: unreadable });
         return;
       }
-      if (state.phase === "connected" || state.phase === "offline" || connecting === generation) return;
+      if (state.me) return verify(state.me);
+      if (state.phase === "offline" || connecting === generation) return;
       await connect();
-    })().finally(() => { checking = null; });
+    })().finally(() => {
+      checking = null;
+      if (state.verifying) set({ verifying: false });
+    });
     return checking;
   }
 
@@ -329,7 +361,7 @@ export function createSession(deps: {
     }
     if (gen !== generation) return;
     // Another person's code: nothing of the earlier one may stay.
-    if (me.member.id !== state.me.member.id || me.organization.id !== state.me.organization.id) return connect();
+    if (!samePerson(me, state.me)) return connect();
     set({ me });
     const answered = await Promise.all([loadDecisions(), loadAssigned()]);
     if (gen !== generation) return;
@@ -409,6 +441,9 @@ export function createSession(deps: {
 
   /** Open or refresh a task. Old results go; what is not settled stays. */
   async function openTask(number: number): Promise<void> {
+    const gen = generation;
+    if (checking) await checking;
+    if (gen !== generation) return;
     const saves = Object.fromEntries(
       Object.entries(state.tasks[number]?.saves ?? {}).filter(([, s]) => s.status === "saving" || s.status === "unknown"),
     );
@@ -437,7 +472,8 @@ export function createSession(deps: {
       const detail = await loadTask(number);
       const after = state.tasks[number]?.saves[field];
       if (gen !== generation || !detail || after?.key !== save.key || after.status === "saving") return;
-      setSave(number, field, matches(detail, save.change) ? { ...after, status: "saved" } : { ...after, checked: true });
+      // Atoll refused this write: a matching value does not make it saved.
+      setSave(number, field, { ...after, checked: true, same: matches(detail, save.change) });
       return;
     }
     if (gen !== generation) return;
@@ -449,6 +485,7 @@ export function createSession(deps: {
 
   const mayWrite = (number: number) =>
     state.phase === "connected" &&
+    !state.verifying &&
     canEdit(state, number) &&
     !Object.values(state.tasks[number]?.saves ?? {}).some((s) => s.status === "saving");
 
@@ -472,7 +509,7 @@ export function createSession(deps: {
   async function retryTask(number: number, field: Field): Promise<void> {
     const save = state.tasks[number]?.saves[field];
     const detail = state.tasks[number]?.detail;
-    if (save?.status !== "failed" || !detail || !mayWrite(number)) return;
+    if (save?.status !== "failed" || save.same || !detail || !mayWrite(number)) return;
     let { change, before } = save;
     if (change.assigneeIds !== undefined) {
       const wanted = change.assigneeIds;
@@ -519,6 +556,9 @@ export function createSession(deps: {
   }
 
   async function openDecision(id: string): Promise<void> {
+    const gen = generation;
+    if (checking) await checking;
+    if (gen !== generation) return;
     const have = state.answers[id];
     if (have?.notice && have.notice.kind !== "answered" && !have.send) setDecision(id, { notice: null });
     await loadDecision(id);
@@ -578,7 +618,7 @@ export function createSession(deps: {
 
   async function send(id: string): Promise<void> {
     const d = draftable(id);
-    if (!d?.detail || d.loading || state.phase !== "connected" || !canAnswer(state)) return;
+    if (!d?.detail || d.loading || state.phase !== "connected" || state.verifying || !canAnswer(state)) return;
     if (d.detail.decision.mode !== "answer" || (d.notice && d.notice.kind !== "changed" && d.notice.kind !== "not_sent")) return;
     const answers = answersFor(d);
     if (!answers) return;
@@ -588,7 +628,7 @@ export function createSession(deps: {
 
   async function checkAnswer(id: string): Promise<void> {
     const sending = state.answers[id]?.send;
-    if (sending?.status !== "unknown" || state.phase !== "connected") return;
+    if (sending?.status !== "unknown" || state.phase !== "connected" || state.verifying || !canAnswer(state)) return;
     await post(id, sending, true);
   }
 
