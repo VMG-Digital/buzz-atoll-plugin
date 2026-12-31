@@ -799,6 +799,9 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
         </div>
       );
     }
+    if (notice.kind === "not_found" && notice.unsure) {
+      return <div className="note warn"><b>We do not know if your answer was sent.</b> This question is not in Atoll any more.</div>;
+    }
     const why = {
       changed: "The question changed after you opened it. This is the new version.",
       not_sent: held
@@ -838,6 +841,8 @@ export function createScreens(React: typeof ReactTypes, deps: ScreenDeps) {
             </>
           );
         }
+        // The notice above already says that it is gone.
+        if (notice?.kind === "not_found") return <div className="row">{toList}</div>;
         if (entry?.error === "not_found") return <p>This question was not found.</p>;
         if (entry?.error === "forbidden") return <p>You cannot see this question.</p>;
         if (entry?.error === "offline") return null;

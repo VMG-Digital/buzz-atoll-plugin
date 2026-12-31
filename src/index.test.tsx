@@ -65,7 +65,9 @@ describe("apply", () => {
     apply(world.ctx);
     await settle();
     expect([...stored.keys()]).toEqual([]);
-    expect(vi.mocked(localStorage.getItem)).not.toHaveBeenCalled();
+    // The one value of this version that is read is the project of the Board tab.
+    const read = vi.mocked(localStorage.getItem).mock.calls.map(([key]) => key);
+    expect(read.filter((key) => key !== "com.vmgdigital.atoll.boardProjectId")).toEqual([]);
   });
 
   it("registers the same surfaces, and every request uses the slot", async () => {

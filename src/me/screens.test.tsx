@@ -508,6 +508,42 @@ describe("decision", () => {
     expect(screen.queryByRole("radio")).toBeNull();
   });
 
+  it("takes a question that is gone off the screen, with the way back", async () => {
+    const world = await page();
+    await click(button("Answer"));
+    await click(radio(/Each day/));
+    world.control.asks.splice(world.control.asks.findIndex((ask) => ask.id === ID.d214), 1);
+    await click(button("Send answer"));
+    expect(text()).toContain("Your answer was not sent. This question is not in Atoll any more.");
+    expect(text()).not.toMatch(/How often|summary email|Each day|Loading…|was not found/);
+    expect(screen.queryByRole("radio")).toBeNull();
+    await click(button("Back to My decisions"));
+    expect(screen.getByRole("tab", { name: "My decisions 2" })).toBeTruthy();
+
+    cleanup();
+    await show(<world.screens.DecisionView id={ID.d214} />);
+    expect(text()).toContain("This question was not found.");
+    expect(text()).not.toContain("not in Atoll any more");
+  });
+
+  it("does not say not sent when the check finds the question gone", async () => {
+    const world = await question();
+    world.control.fail("answer", "unknown", { applied: true });
+    await click(radio(/Each Monday/));
+    await click(button("Send answer"));
+    world.control.asks.splice(world.control.asks.findIndex((ask) => ask.id === ID.d214), 1);
+    await click(button("Check again"));
+    const doubt = "We do not know if your answer was sent. This question is not in Atoll any more.";
+    expect(text()).toContain(doubt);
+    expect(text()).not.toMatch(/was not sent|How often|Each Monday|Loading…/);
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+
+    cleanup();
+    await show(<world.screens.DecisionView id={ID.d214} />);
+    expect(text()).toContain(doubt);
+    expect(text()).not.toMatch(/was not sent|was not found/);
+  });
+
   it("keeps the answer when the outcome is unknown, and checks with the same key", async () => {
     const world = await question();
     world.control.fail("answer", "unknown", { applied: true });

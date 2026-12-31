@@ -272,11 +272,59 @@ describe("reading answers", () => {
     expect(await kind(answering(answer).client.assigned())).toBe("offline");
   });
 
-  it("does not take the answer of another task or ask for a write", async () => {
-    const other = { json: { task: { id: ID.task211, version: "v2" }, repeated: false } };
-    expect(await kind(change(answering(other).client))).toBe("unknown");
-    expect(await kind(reply(answering({ json: { answer: { askId: ID.d198 }, repeated: false } }).client))).toBe("unknown");
+  // The success replies of the contract, with every field.
+  const changed = (more: object = {}) => ({
+    id: ID.task207, status: "todo", priority: 0, dueDate: null, assigneeIds: [ID.robin],
+    updatedAt: "2027-01-10T08:30:00+00:00", version: "v2", ...more,
+  });
+  const stored = (more: object = {}) => ({
+    askId: ID.d214, revisionId: "revision-1214-1", answeredBy: { name: "Robin Vale", type: "human" },
+    answeredAt: "2027-01-10T08:30:00+00:00", answers: { q1: { value: "daily" } }, comment: null, ...more,
+  });
+  const taskReply = (task: object, more: object = { repeated: false }) => change(answering({ json: { task, ...more } }).client);
+  const askReply = (answer: object, more: object = { repeated: false }) => reply(answering({ json: { answer, ...more } }).client);
+
+  it("takes a complete success reply of a write, with what may be null", async () => {
+    expect(await taskReply(changed({ priority: null }), { repeated: true })).toEqual({ version: "v2", repeated: true });
+    expect(await kind(askReply(stored({ answeredBy: { name: null, type: "human" } })))).toBe("ok");
+  });
+
+  it("does not take the answer of another task, ask or revision for a write", async () => {
+    expect(await kind(taskReply(changed({ id: ID.task211 })))).toBe("unknown");
+    expect(await kind(askReply(stored({ askId: ID.d198 })))).toBe("unknown");
+    expect(await kind(askReply(stored({ revisionId: "revision-1214-2" })))).toBe("unknown");
     expect(await kind(change(answering({ json: {} }).client))).toBe("unknown");
+  });
+
+  it.each(["id", "status", "priority", "dueDate", "assigneeIds", "updatedAt", "version"])("is unknown when a change reply has no %s", async (field) => {
+    expect(await kind(taskReply(changed({ [field]: undefined })))).toBe("unknown");
+  });
+
+  it.each(["askId", "revisionId", "answeredBy", "answeredAt", "answers", "comment"])("is unknown when an answer reply has no %s", async (field) => {
+    expect(await kind(askReply(stored({ [field]: undefined })))).toBe("unknown");
+  });
+
+  it.each([
+    ["no name of who answered", { answeredBy: { type: "human" } }],
+    ["no type of who answered", { answeredBy: { name: null } }],
+    ["an empty answer entry", { answers: { q1: {} } }],
+    ["an entry with a null value and no comment", { answers: { q1: { value: null } } }],
+  ])("is unknown when an answer reply has %s", async (_name, more) => {
+    expect(await kind(askReply(stored(more)))).toBe("unknown");
+  });
+
+  it("takes an answer entry with only a comment, and a short answer in already_answered", async () => {
+    expect(await kind(askReply(stored({ answers: { q1: { comment: "Later." } } })))).toBe("ok");
+    const short = { status: 409, json: { code: "already_answered", answer: { answeredBy: { type: "human" }, answeredAt: "2027-01-10T08:30:00+00:00", answers: { q1: {} } } } };
+    await expect(reply(answering(short).client)).rejects.toMatchObject({ kind: "answered", answer: { by: null, comment: null } });
+  });
+
+  it("is unknown when a write reply has a wrong value or does not say whether it was a repeat", async () => {
+    expect(await kind(taskReply(changed({ priority: 9 })))).toBe("unknown");
+    expect(await kind(taskReply(changed({ assigneeIds: [1] })))).toBe("unknown");
+    expect(await kind(askReply(stored({ answers: { q1: "daily" } })))).toBe("unknown");
+    expect(await kind(taskReply(changed(), {}))).toBe("unknown");
+    expect(await kind(askReply(stored(), {}))).toBe("unknown");
   });
 
   it("loads the statuses and assignees only for a task the person can edit", async () => {

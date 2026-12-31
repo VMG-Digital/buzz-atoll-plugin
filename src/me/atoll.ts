@@ -33,6 +33,8 @@ const str: Parse<string> = (value) => (typeof value === "string" ? value : wrong
 const bool: Parse<boolean> = (value) => (typeof value === "boolean" ? value : wrong());
 const int: Parse<number> = (value) => (Number.isInteger(value) && (value as number) >= 0 ? (value as number) : wrong());
 const optional = <T>(parse: Parse<T>): Parse<T | null> => (value) => (value === null || value === undefined ? null : parse(value));
+/** For a key that Atoll always sends: null is a value, a missing key is not. */
+const nullable = <T>(parse: Parse<T>): Parse<T | null> => (value) => (value === null ? null : parse(value));
 const list = <T>(parse: Parse<T>): Parse<T[]> => (value) => (Array.isArray(value) ? value.map(parse) : wrong());
 
 /** It goes into a style, where anything else (a url(...)) could load a remote address. */
@@ -63,8 +65,9 @@ const status: Parse<Status> = (value) => {
   return { key: str(v.key), label: str(v.label), color: color(v.color), stage: str(v.stage) };
 };
 
-const priority: Parse<Priority | null> = optional((value) =>
-  value === 0 || value === 1 || value === 2 || value === 3 ? value : wrong());
+const priorityValue: Parse<Priority> = (value) =>
+  value === 0 || value === 1 || value === 2 || value === 3 ? value : wrong();
+const priority = optional(priorityValue);
 
 const task: Parse<Task> = (value) => {
   const v = record(value);
@@ -178,6 +181,17 @@ const me: Parse<Me> = (value) => {
   };
 };
 
+/** The task of a change reply has only these fields. Only the version is used. */
+const changedTask = (value: unknown) => {
+  const v = record(value);
+  str(v.status);
+  nullable(priorityValue)(v.priority);
+  nullable(str)(v.dueDate);
+  list(str)(v.assigneeIds);
+  str(v.updatedAt);
+  return { id: str(v.id), version: str(v.version) };
+};
+
 const givenAnswer: Parse<GivenAnswer> = (value) => {
   const v = record(value);
   const answers: Answers = {};
@@ -187,6 +201,18 @@ const givenAnswer: Parse<GivenAnswer> = (value) => {
     answers[id] = { value: optional(str)(entry.value) ?? "", ...(comment ? { comment } : {}) };
   }
   return { by: actor(v.answeredBy).name, at: str(v.answeredAt), answers, comment: optional(str)(v.comment) };
+};
+
+/** The answer in the reply of a write, which is complete: the one of `already_answered` may not be. */
+const storedAnswer = (v: Record<string, unknown>) => {
+  givenAnswer(v);
+  const by = record(v.answeredBy);
+  nullable(str)(by.name);
+  nullable(str)(v.comment);
+  for (const raw of Object.values(record(v.answers))) {
+    const entry = record(raw);
+    if (typeof entry.value !== "string" && typeof entry.comment !== "string") wrong();
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -362,13 +388,17 @@ export function createAtollClient(deps: {
     updateTask: async ({ expected, taskId, version, change, key }) =>
       call("PATCH", `/tasks/${uuid(taskId)}`, (value) => {
         const v = record(value);
-        const changed = record(v.task);
+        const changed = changedTask(v.task);
         if (changed.id !== taskId) wrong();
-        return { version: str(changed.version), repeated: bool(v.repeated) };
+        return { version: changed.version, repeated: bool(v.repeated) };
       }, { body: { expected, idempotencyKey: key, version, changes: change } }),
     answer: async ({ expected, askId, revisionId, answers, key }) =>
       call("POST", `/decisions/${uuid(askId)}/answer`, (value) => {
-        if (record(record(value).answer).askId !== askId) wrong();
+        const v = record(value);
+        const stored = record(v.answer);
+        if (stored.askId !== askId || stored.revisionId !== revisionId) wrong();
+        storedAnswer(stored);
+        bool(v.repeated);
       }, { body: { expected, idempotencyKey: key, revisionId, answers } }),
   };
 }

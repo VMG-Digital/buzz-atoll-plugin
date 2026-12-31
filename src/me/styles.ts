@@ -1,6 +1,6 @@
 // Every selector stays under .atoll-me, so nothing leaks into Buzz.
 export const styles = `
-.atoll-me{--am-text:var(--text-standard,CanvasText);--am-subtle:var(--text-subtle,#737373);--am-line:var(--border-standard,rgba(127,127,127,.28));--am-fill:var(--surface-inset,rgba(127,127,127,.12));--am-radius:8px;color:var(--am-text);font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;min-width:0;overflow-wrap:anywhere}
+.atoll-me{--am-text:var(--text-standard,CanvasText);--am-subtle:var(--text-subtle,light-dark(#737373,#a3a3a3));--am-line:var(--border-standard,rgba(127,127,127,.28));--am-fill:var(--surface-inset,rgba(127,127,127,.12));--am-radius:8px;color:var(--am-text);font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;min-width:0;overflow-wrap:anywhere}
 .atoll-me *{box-sizing:border-box}
 .atoll-me.page{height:100%;overflow-y:auto;padding:18px 16px}
 .atoll-me .stack{display:flex;flex-direction:column;gap:12px;min-width:0;max-width:640px}
@@ -17,7 +17,7 @@ export const styles = `
 .atoll-me .btn,.atoll-me .entry button{appearance:none;display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:8px 20px;border:0;border-radius:34px;background:var(--am-fill);color:var(--am-text);font-family:inherit;font-size:14px;font-weight:500;line-height:1.3;text-decoration:none;cursor:pointer}
 .atoll-me .btn.main,.atoll-me .entry button{background:var(--affordance-prominent,CanvasText);color:var(--text-on-prominent,Canvas)}
 .atoll-me .btn.sm{min-height:32px;padding:5px 14px}
-.atoll-me .btn.danger{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,#b4232a)}
+.atoll-me .btn.danger{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,light-dark(#b4232a,#ff9592))}
 .atoll-me .btn:disabled{opacity:.45;cursor:default}
 .atoll-me .lnk{display:inline-flex;align-items:center;font-size:13px;color:var(--am-subtle);text-underline-offset:2px}
 .atoll-me a{color:inherit}
@@ -33,13 +33,13 @@ export const styles = `
 .atoll-me .meta b{font-weight:600}
 .atoll-me .acts{margin-top:8px}
 .atoll-me .dot{width:8px;height:8px;border-radius:99px;flex:none;display:inline-block}
-.atoll-me .late{color:var(--text-danger,#b4232a);font-weight:500}
+.atoll-me .late{color:var(--text-danger,light-dark(#b4232a,#ff9592));font-weight:500}
 .atoll-me .list{display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
 .atoll-me .grp{font-size:13px;font-weight:600;margin-top:4px}
 .atoll-me .grp span{font-weight:400;color:var(--am-subtle)}
 .atoll-me .note{border-radius:12px;padding:10px 12px;font-size:13px;background:var(--surface-inset,rgba(127,127,127,.06));border:1px solid var(--am-line)}
-.atoll-me .note.bad{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,#b4232a);border-color:transparent}
-.atoll-me .note.warn{background:rgba(245,158,11,.14);color:var(--text-warning,#8a5a00);border-color:transparent}
+.atoll-me .note.bad{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,light-dark(#b4232a,#ff9592));border-color:transparent}
+.atoll-me .note.warn{background:rgba(245,158,11,.14);color:var(--text-warning,light-dark(#8a5a00,#ffe7b3));border-color:transparent}
 .atoll-me .note .btn{margin-top:8px}
 .atoll-me .steps{list-style:none;margin:0;padding:0;display:grid;gap:14px}
 .atoll-me .steps li{display:grid;grid-template-columns:26px minmax(0,1fr);gap:10px}
@@ -49,8 +49,8 @@ export const styles = `
 .atoll-me .fields dt{font-size:12px;color:var(--am-subtle)}
 .atoll-me .fields dd{margin:0;min-width:0}
 .atoll-me .msg{margin-top:4px;font-size:12px}
-.atoll-me .ok{color:var(--text-success,#1e6a49)}
-.atoll-me .err{color:var(--text-danger,#b4232a)}
+.atoll-me .ok{color:var(--text-success,light-dark(#1e6a49,#7ce2b0))}
+.atoll-me .err{color:var(--text-danger,light-dark(#b4232a,#ff9592))}
 .atoll-me select,.atoll-me input[type=date],.atoll-me textarea{font-family:inherit;font-size:13px;color:inherit;background:var(--surface-base,transparent);border:1px solid var(--am-line);border-radius:6px;padding:5px 6px;max-width:100%}
 .atoll-me .pill{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--am-line);border-radius:999px;padding:0 0 0 10px}
 .atoll-me .pill button{appearance:none;border:0;background:none;color:inherit;font-family:inherit;font-size:16px;cursor:pointer;width:32px;height:32px;border-radius:99px}

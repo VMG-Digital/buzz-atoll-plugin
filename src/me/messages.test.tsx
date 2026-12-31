@@ -269,6 +269,87 @@ describe("the board", () => {
   });
 });
 
+describe("the saved project", () => {
+  const KEY = "com.vmgdigital.atoll.boardProjectId";
+  const saved = () => globalThis.localStorage.getItem(KEY);
+  const of = (member: string) => `${member}/${ID.example}/${ID.newsletter}`;
+  const own = of(ID.robin);
+
+  /** Connected, with a chosen project and no board on screen. */
+  async function chosen() {
+    globalThis.localStorage.setItem(KEY, own);
+    const world = await connectedWorld();
+    await act(() => world.session.openTask(ID.task207));
+    expect(saved()).toBe(own);
+    return world;
+  }
+
+  it("is stored with the person, and used again after a restart", async () => {
+    await board();
+    fireEvent.change(screen.getByLabelText("Project"), { target: { value: ID.newsletter } });
+    await settle();
+    expect(saved()).toBe(own);
+    cleanup();
+    await board();
+    expect(screen.getByLabelText<HTMLSelectElement>("Project").value).toBe(ID.newsletter);
+    expect(saved()).toBe(own);
+  });
+
+  it.each([
+    ["another person", of(ID.kim)],
+    ["another workspace", `${ID.robin}/${ID.second}/${ID.newsletter}`],
+    ["the old form", ID.newsletter],
+  ])("is removed and not used when it is of %s", async (_name, value) => {
+    globalThis.localStorage.setItem(KEY, value);
+    await board();
+    expect(screen.getByLabelText<HTMLSelectElement>("Project").value).toBe(ID.website);
+    expect(saved()).toBeNull();
+  });
+
+  it.each([
+    ["disconnect", (w: World) => w.session.disconnect()],
+    ["access removed", (w: World) => { w.control.ended = true; return w.session.reload(); }],
+    ["no code", (w: World) => { w.control.code = "missing"; return w.session.check(); }],
+    ["a code without read", (w: World) => { w.control.actions = []; return w.session.check(); }],
+    ["another person's code", (w: World) => { w.control.person = "kim"; return w.session.check(); }],
+    ["a write refused for another person, then offline", (w: World) => {
+      w.control.person = "kim";
+      w.control.fail("me", "offline");
+      return w.session.changeTask(ID.task207, { priority: 0 });
+    }],
+    ["another person's code, then offline", (w: World) => {
+      w.control.person = "kim";
+      const release = w.control.hold("me");
+      const checked = w.session.check();
+      return settle().then(() => { w.control.fail("me", "offline"); release(); return checked; });
+    }],
+  ] as const)("is removed on %s, without a board on screen", async (_name, leave) => {
+    const world = await chosen();
+    await act(async () => { await leave(world); });
+    await settle();
+    expect(saved()).toBeNull();
+  });
+
+  it.each([
+    ["offline", (w: World) => { w.control.fail("me", "offline"); return w.session.check(); }],
+    ["Buzz access switched off", (w: World) => { w.control.off = true; return w.session.reload(); }],
+    ["a stop of the plugin", async (w: World) => w.session.dispose()],
+  ] as const)("stays on %s", async (_name, run) => {
+    const world = await chosen();
+    await act(async () => { await run(world); });
+    await settle();
+    expect(saved()).toBe(own);
+  });
+
+  it("stays when Buzz cannot say at the start whether there is a code", async () => {
+    globalThis.localStorage.setItem(KEY, own);
+    const world = setup();
+    world.control.statusFails = true;
+    await act(() => world.session.check());
+    expect(saved()).toBe(own);
+  });
+});
+
 describe("null names", () => {
   it("shows others as Someone and the person as their Atoll account", async () => {
     const world = setup();

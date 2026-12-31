@@ -4,10 +4,11 @@ import { createAtollClient } from "./atoll";
 import { createFakeServer, FAKE_NOW, ID, type Route } from "./fake-server";
 import { completeDate, groupAssigned } from "./format";
 import { connectionFrom } from "./host";
-import { canEdit, createSession } from "./session";
+import { canEdit, createSession, taskOf } from "./session";
 import type { Task, TaskChange } from "./types";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const settle = async () => { for (let i = 0; i < 20; i++) await flush(); };
 
 const KEY = (n: number) => `invented-repeat-key-${n}`;
 
@@ -748,6 +749,420 @@ describe("decisions", () => {
     world.session.choose(ID.d214, "q1", "weekly");
     await world.session.send(ID.d214);
     expect(world.control.callsOf("answer")).toEqual([]);
+  });
+});
+
+/** As if Atoll no longer showed the ask to this person. */
+const removeAsk = (world: World, id: string) =>
+  world.control.asks.splice(world.control.asks.findIndex((ask) => ask.id === id), 1);
+
+const gone = { detail: null, loading: false, picks: {}, texts: {}, send: null };
+
+describe("an ask or a task that Atoll no longer shows", () => {
+  async function drafted() {
+    const world = await onDecision();
+    world.session.choose(ID.d214, "q1", "other");
+    world.session.describe(ID.d214, "q1", "Each Friday");
+    return world;
+  }
+  const listed = (world: World) => world.state().decisions.items?.map((ask) => ask.id);
+
+  it("leaves nothing of the ask when the answer gets 404", async () => {
+    const world = await drafted();
+    removeAsk(world, ID.d214);
+    await world.session.send(ID.d214);
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: null, notice: { kind: "not_found" } });
+    expect(listed(world)).toEqual([ID.d176, ID.d198]);
+    await world.session.openDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: "not_found", notice: null });
+  });
+
+  it("leaves nothing of the ask when a repeat gets 404", async () => {
+    const world = await drafted();
+    world.control.fail("answer", "unknown");
+    await world.session.send(ID.d214);
+    removeAsk(world, ID.d214);
+    await world.session.checkAnswer(ID.d214);
+    expect(world.control.callsOf("answer")).toHaveLength(2);
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: null, notice: { kind: "not_found", unsure: true } });
+    expect(listed(world)).toEqual([ID.d176, ID.d198]);
+  });
+
+  it("drops the content also when /me does not answer after the 404", async () => {
+    const world = await drafted();
+    removeAsk(world, ID.d214);
+    world.control.fail("me", "offline");
+    await world.session.send(ID.d214);
+    expect(world.state().phase).toBe("offline");
+    expect(world.state().answers[ID.d214]).toMatchObject({ ...gone, notice: { kind: "not_found" } });
+  });
+
+  it("leaves no draft and no title when reading the ask gets 404", async () => {
+    const world = await drafted();
+    removeAsk(world, ID.d214);
+    await world.session.loadDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: "not_found", notice: null });
+    expect(listed(world)).toEqual([ID.d176, ID.d198]);
+    expect(world.state().decisions.total).toBe(2);
+  });
+
+  it("drops an answer that was held back, and says that it was not sent", async () => {
+    const world = await drafted();
+    world.control.fail("answer", "limited", { retryAfter: "1" });
+    await world.session.send(ID.d214);
+    removeAsk(world, ID.d214);
+    await world.session.loadDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: "not_found", notice: { kind: "not_found" } });
+  });
+
+  it("leaves no title in a list and no chip when reading the task gets 404", async () => {
+    const world = await connected();
+    await world.session.showBoard(ID.website, false);
+    await world.session.search("start page");
+    world.session.lookup("207");
+    await settle();
+    const { assigned, board } = world.state();
+    expect(world.state().chips["207"].task?.id).toBe(ID.task207);
+    world.control.tasks = world.control.tasks.filter((task) => task.id !== ID.task207);
+    await world.session.loadTask(ID.task207);
+    const state = world.state();
+    expect(taskOf(state, ID.task207)).toMatchObject({ detail: null, error: "not_found" });
+    expect(state.assigned.total).toBe(assigned.total - 1);
+    expect(state.board.total).toBe(board.total - 1);
+    expect(state.search.items).toEqual([]);
+    expect(state.chips).toEqual({});
+    expect(JSON.stringify(state)).not.toContain("Write the text for the start page");
+  });
+
+  it("leaves nothing of the task when a change gets 404 and the next read no answer", async () => {
+    const world = await connected();
+    await world.session.openTask(ID.task207);
+    world.control.fail("updateTask", "not_found");
+    world.control.fail("task", "offline");
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(taskOf(world.state(), ID.task207)).toMatchObject({ detail: null, error: "offline" });
+    expect(JSON.stringify(world.state())).not.toContain("Write the text for the start page");
+  });
+
+  it("drops the chip of a link that was never read", async () => {
+    const world = await connected();
+    world.session.lookup("207");
+    await settle();
+    world.control.fail("task", "not_found");
+    await world.session.loadTask("website/207");
+    expect(world.state().chips).toEqual({});
+  });
+});
+
+/** A task by title and in every list, and as the chip "207". */
+const TITLE = "Write the text for the start page";
+async function everywhere() {
+  const world = await connected();
+  await world.session.showBoard(ID.website, false);
+  await world.session.search("start page");
+  world.session.lookup("207");
+  await settle();
+  return world;
+}
+const removeTask = (world: World) => {
+  world.control.tasks = world.control.tasks.filter((task) => task.id !== ID.task207);
+};
+const has207 = (items: { id: string }[] | null) => Boolean(items?.some((item) => item.id === ID.task207));
+
+describe("a link's first 404", () => {
+  it("takes the task out of every list, the chip and the task opened by its id", async () => {
+    const world = await everywhere();
+    const { assigned, board } = world.state();
+    // Another project with the same number: not this task.
+    await world.session.loadTask("newsletter/207");
+    expect(has207(world.state().assigned.items)).toBe(true);
+    removeTask(world);
+    await world.session.loadTask("website/207");
+    const state = world.state();
+    expect(taskOf(state, "website/207")?.error).toBe("not_found");
+    expect(taskOf(state, ID.task207)).toMatchObject({ detail: null, loading: false, error: "not_found" });
+    expect([state.assigned.items, state.board.items, state.search.items].map(has207)).toEqual([false, false, false]);
+    expect([state.assigned.total, state.board.total]).toEqual([assigned.total - 1, board.total - 1]);
+    expect(state.chips).toEqual({});
+    expect(JSON.stringify(state)).not.toContain(TITLE);
+  });
+});
+
+describe("a read that began before Atoll stopped showing something", () => {
+  const lists = [
+    ["assigned", (world: World) => world.session.reload()],
+    ["board", (world: World) => world.session.loadBoard()],
+    ["search", (world: World) => world.session.search("start page")],
+  ] as const;
+
+  it.each(lists.flatMap(([route, read]) => [ID.task207, "website/207"].map((ref) => [route, ref, read] as const)))(
+    "does not bring the task back into %s (404 for %s); a later read may", async (route, ref, read) => {
+      const world = await everywhere();
+      const before = world.state()[route];
+      const [...tasks] = world.control.tasks;
+      const release = world.control.hold(route);
+      const reading = read(world);
+      await settle();
+      removeTask(world);
+      await world.session.loadTask(ref);
+      release();
+      await reading;
+      const after = world.state()[route];
+      expect(has207(after.items)).toBe(false);
+      if ("total" in after && "total" in before) expect([after.total, after.loading]).toEqual([before.total - 1, false]);
+      expect(JSON.stringify(world.state())).not.toContain(TITLE);
+
+      world.control.tasks = tasks;
+      await read(world);
+      expect(has207(world.state()[route].items)).toBe(true);
+    });
+
+  it("does not leave a first board read loading", async () => {
+    const world = await connected();
+    const release = world.control.hold("board");
+    const reading = world.session.showBoard(ID.website, false);
+    await settle();
+    removeTask(world);
+    await world.session.loadTask(ID.task207);
+    release();
+    await reading;
+    const { board } = world.state();
+    expect(board.loading).toBe(false);
+    expect(has207(board.items)).toBe(false);
+    expect(board.total).toBe(board.items!.length);
+  });
+
+  it("does not bring the task back as a chip, and the next lookup asks again", async () => {
+    const world = await connected();
+    const release = world.control.hold("task");
+    world.session.lookup("207");
+    await settle();
+    removeTask(world);
+    await world.session.loadTask(ID.task207);
+    release();
+    await settle();
+    expect(world.state().chips).toEqual({});
+    world.session.lookup("207");
+    await settle();
+    expect(world.state().chips["207"]).toMatchObject({ loading: false, task: null });
+  });
+
+  it("does not take a chip reply that waits for /me", async () => {
+    const world = await connected();
+    const chip = world.control.hold("task");
+    world.session.lookup("207");
+    await settle();
+    removeTask(world);
+    const me = world.control.hold("me");
+    const reading = world.session.loadTask(ID.task207);
+    await settle();
+    chip();
+    await settle();
+    expect(world.state().chips["207"].loading).toBe(true);
+    me();
+    await reading;
+    await settle();
+    expect(world.state().chips).toEqual({});
+  });
+
+  it("does not keep the earlier task of a chip when its refresh gets no answer", async () => {
+    const world = await connected();
+    world.session.lookup("207");
+    await settle();
+    world.later(61_000);
+    const release = world.control.hold("task");
+    world.control.fail("task", "offline");
+    world.session.lookup("207");
+    await settle();
+    removeTask(world);
+    await world.session.loadTask(ID.task207);
+    release();
+    await settle();
+    expect(world.state().chips).toEqual({});
+  });
+
+  it("does not store a task read under the id when its link gets 404", async () => {
+    const world = await connected();
+    const release = world.control.hold("task");
+    const reading = world.session.loadTask(ID.task207);
+    await settle();
+    removeTask(world);
+    await world.session.loadTask("website/207");
+    release();
+    expect(await reading).toBeNull();
+    expect(taskOf(world.state(), ID.task207)).toMatchObject({ detail: null, loading: false, error: "not_found" });
+    expect(JSON.stringify(world.state())).not.toContain(TITLE);
+  });
+
+  it("does not bring an ask back into the decisions", async () => {
+    const world = await onDecision();
+    const release = world.control.hold("decisions");
+    const reading = world.session.reload();
+    await settle();
+    removeAsk(world, ID.d214);
+    await world.session.loadDecision(ID.d214);
+    release();
+    await reading;
+    const { decisions } = world.state();
+    expect(decisions.items?.map((ask) => ask.id)).toEqual([ID.d176, ID.d198]);
+    expect(decisions).toMatchObject({ total: 2, loading: false });
+  });
+
+  it("starts no read of an ask while its answer is on the way, so none brings it back", async () => {
+    const world = await onDecision();
+    world.session.choose(ID.d214, "q1", "daily");
+    removeAsk(world, ID.d214);
+    const release = world.control.hold("answer");
+    const sending = world.session.send(ID.d214);
+    await settle();
+    const reads = world.control.callsOf("decision").length;
+    await world.session.openDecision(ID.d214);
+    expect(world.control.callsOf("decision")).toHaveLength(reads);
+    release();
+    await sending;
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: null, notice: { kind: "not_found" } });
+  });
+});
+
+describe("an answer whose outcome is not known", () => {
+  const unsure = { kind: "not_found", unsure: true };
+
+  async function lost() {
+    const world = await onDecision();
+    world.session.choose(ID.d214, "q1", "daily");
+    world.control.fail("answer", "unknown", { applied: true });
+    await world.session.send(ID.d214);
+    return world;
+  }
+
+  it("is never called not sent after a repeat 404, also when the ask is opened again", async () => {
+    const world = await lost();
+    world.control.fail("answer", "not_found");
+    await world.session.checkAnswer(ID.d214);
+    expect(world.control.decision(ID.d214).status).toBe("answered");
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: null, notice: unsure });
+
+    const [ask] = world.control.asks.filter((one) => one.id === ID.d214);
+    removeAsk(world, ID.d214);
+    await world.session.openDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toEqual({ ...gone, error: "not_found", notice: unsure });
+    await world.session.loadDecision(ID.d214);
+    expect(world.state().answers[ID.d214].notice).toEqual(unsure);
+
+    // Atoll shows it again: its real state.
+    world.control.asks.unshift(ask);
+    await world.session.openDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toMatchObject({ detail: { status: "answered" }, notice: { kind: "answered", afterSend: false } });
+  });
+
+  it("shows an ask that is open again with no notice", async () => {
+    const world = await onDecision();
+    world.session.choose(ID.d214, "q1", "daily");
+    world.control.fail("answer", "unknown");
+    await world.session.send(ID.d214);
+    world.control.fail("answer", "not_found");
+    await world.session.checkAnswer(ID.d214);
+    await world.session.openDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toMatchObject({ detail: { status: "open" }, send: null, notice: null });
+  });
+
+  it("stays in doubt after a held back repeat and then a 404", async () => {
+    const world = await lost();
+    world.control.fail("answer", "limited", { retryAfter: "1" });
+    await world.session.checkAnswer(ID.d214);
+    expect(world.state().answers[ID.d214].send?.status).toBe("unknown");
+    world.later(2_000);
+    removeAsk(world, ID.d214);
+    await world.session.checkAnswer(ID.d214);
+    expect(world.state().answers[ID.d214].notice).toEqual(unsure);
+  });
+
+  it.each(["forbidden", "needs_atoll", "no_action", "invalid", "offline", "busy", "server"] as const)(
+    "stays unknown when the repeat gets %s", async (failure) => {
+      const world = await lost();
+      world.control.fail("answer", failure);
+      await world.session.checkAnswer(ID.d214);
+      await settle();
+      expect(world.control.callsOf("answer")).toHaveLength(2);
+      if (failure !== "no_action") expect(world.state().answers[ID.d214].send?.status).toBe("unknown");
+      expect(world.state().answers[ID.d214].notice).toBeNull();
+    });
+});
+
+describe("a saved change", () => {
+  it("is shown by the open search", async () => {
+    const world = await connected();
+    await world.session.search("start page");
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(world.state().search).toMatchObject({ query: "start page", items: [{ id: ID.task207, priority: 0 }] });
+  });
+});
+
+describe("a success reply that is not complete", () => {
+  /** The first write reaches Atoll, but its reply loses a field. */
+  async function cut(route: "updateTask" | "answer", damage?: (body: any) => void) {
+    const server = createFakeServer(React, { now: () => FAKE_NOW });
+    let first = true;
+    const client = createAtollClient({
+      request: async (input) => {
+        const response = await server.host.request(input);
+        if (input.method === "GET" || !first) return response;
+        first = false;
+        const body = JSON.parse(response.body);
+        if (damage) damage(body);
+        else delete (route === "answer" ? body : body.task)[route === "answer" ? "repeated" : "status"];
+        return { ...response, body: JSON.stringify(body) };
+      },
+      now: () => FAKE_NOW,
+    });
+    const session = createSession({
+      client, connection: connectionFrom(React, server.host)!, now: () => FAKE_NOW, newKey: () => KEY(1),
+    });
+    worlds.push(server.control);
+    await session.check();
+    if (route === "answer") await session.openDecision(ID.d214);
+    else await session.openTask(ID.task207);
+    return { ...server, session };
+  }
+
+  it("keeps an answer unknown, and Check again sends the same request", async () => {
+    const { session, control } = await cut("answer");
+    session.choose(ID.d214, "q1", "daily");
+    await session.send(ID.d214);
+    expect(session.snapshot().answers[ID.d214].send?.status).toBe("unknown");
+    await session.checkAnswer(ID.d214);
+    const [one, two] = control.bodies("answer");
+    expect(two).toEqual(one);
+    expect(session.snapshot().answers[ID.d214].send?.status).toBe("sent");
+  });
+
+  it("does not call an answer sent without its nullable keys and with an empty entry", async () => {
+    const { session } = await cut("answer", (body) => {
+      delete body.answer.comment;
+      delete body.answer.answeredBy.name;
+      body.answer.answers.q1 = {};
+    });
+    session.choose(ID.d214, "q1", "daily");
+    await session.send(ID.d214);
+    expect(session.snapshot().answers[ID.d214].send?.status).toBe("unknown");
+  });
+
+  it("does not call a change saved without priority and due date", async () => {
+    const { session } = await cut("updateTask", (body) => {
+      delete body.task.priority;
+      delete body.task.dueDate;
+    });
+    await session.changeTask(ID.task207, { priority: 0 });
+    expect(taskOf(session.snapshot(), ID.task207)?.saves.priority?.status).toBe("unknown");
+  });
+
+  it("keeps a task change unknown, and Check again sends it with the same key", async () => {
+    const { session, control } = await cut("updateTask");
+    await session.changeTask(ID.task207, { priority: 0 });
+    expect(taskOf(session.snapshot(), ID.task207)?.saves.priority?.status).toBe("unknown");
+    await session.checkTask(ID.task207, "priority");
+    expect(control.bodies("updateTask").map((body) => body.idempotencyKey)).toEqual([KEY(1), KEY(1)]);
+    expect(taskOf(session.snapshot(), ID.task207)?.saves.priority?.status).toBe("saved");
   });
 });
 

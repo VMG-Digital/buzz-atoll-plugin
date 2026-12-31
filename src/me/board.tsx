@@ -3,16 +3,28 @@ import type * as ReactTypes from "react";
 import { assigneeText, border, subtle, type Chips } from "./chips";
 import { atollUrl } from "./screens";
 import type { Session } from "./session";
-import type { Task } from "./types";
+import type { Me, Task } from "./types";
 
 const PROJECT_KEY = "com.vmgdigital.atoll.boardProjectId";
 const REFRESH_MS = 60_000;
 
-function readProject(): string {
-  try { return globalThis.localStorage?.getItem(PROJECT_KEY) || ""; } catch { return ""; }
+const ownerOf = (me: Me) => `${me.member.id}/${me.organization.id}/`;
+
+function forgetProject() {
+  try { globalThis.localStorage?.removeItem(PROJECT_KEY); } catch { /* No storage, nothing stored. */ }
 }
-function writeProject(id: string) {
-  try { globalThis.localStorage?.setItem(PROJECT_KEY, id); } catch { /* Not remembered. */ }
+/** The project this person chose, or "". Any other stored value is removed. */
+function readProject(me: Me): string {
+  try {
+    const saved = globalThis.localStorage?.getItem(PROJECT_KEY);
+    if (!saved) return "";
+    if (saved.startsWith(ownerOf(me))) return saved.slice(ownerOf(me).length);
+  } catch { return ""; }
+  forgetProject();
+  return "";
+}
+function writeProject(me: Me, id: string) {
+  try { globalThis.localStorage?.setItem(PROJECT_KEY, ownerOf(me) + id); } catch { /* Not remembered. */ }
 }
 
 export function createBoard(React: typeof ReactTypes, deps: { session: Session; chips: Chips }) {
@@ -20,11 +32,20 @@ export function createBoard(React: typeof ReactTypes, deps: { session: Session; 
   const { session } = deps;
   const { Dot, TaskCard } = deps.chips;
 
+  // These run also while no board is on screen, and end with the session.
+  session.onLeave(forgetProject);
+  // A new start or a new code can find that another person's project is stored.
+  session.subscribe(() => {
+    const { me } = session.snapshot();
+    if (me) readProject(me);
+  });
+
   return function Board({ open }: { open: (taskRef: string) => void }) {
     const state = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
     const { board, search } = state;
     const projects = state.projects.items ?? [];
-    const projectId = [board.projectId, readProject()].find((id) => projects.some((p) => p.id === id)) ?? projects[0]?.id;
+    const saved = state.me ? readProject(state.me) : "";
+    const projectId = [board.projectId, saved].find((id) => projects.some((p) => p.id === id)) ?? projects[0]?.id;
 
     useEffect(() => {
       if (projectId) void session.showBoard(projectId, board.closed);
@@ -71,7 +92,11 @@ export function createBoard(React: typeof ReactTypes, deps: { session: Session; 
           <select
             aria-label="Project"
             value={projectId ?? ""}
-            onChange={(e) => { const id = e.currentTarget.value; writeProject(id); session.pickBoard(id, board.closed); }}
+            onChange={(e) => {
+              const id = e.currentTarget.value;
+              if (state.me) writeProject(state.me, id);
+              session.pickBoard(id, board.closed);
+            }}
             style={{ ...control, padding: "4px 6px" }}
           >
             {projects.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.keyPrefix})</option>)}

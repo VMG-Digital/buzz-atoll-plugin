@@ -55,6 +55,8 @@ var str = (value) => typeof value === "string" ? value : wrong();
 var bool = (value) => typeof value === "boolean" ? value : wrong();
 var int = (value) => Number.isInteger(value) && value >= 0 ? value : wrong();
 var optional = (parse) => (value) => value === null || value === void 0 ? null : parse(value);
+/** For a key that Atoll always sends: null is a value, a missing key is not. */
+var nullable = (parse) => (value) => value === null ? null : parse(value);
 var list = (parse) => (value) => Array.isArray(value) ? value.map(parse) : wrong();
 /** It goes into a style, where anything else (a url(...)) could load a remote address. */
 var color = (value) => typeof value === "string" && COLOR.test(value) ? value : null;
@@ -103,7 +105,8 @@ var status = (value) => {
 		stage: str(v.stage)
 	};
 };
-var priority = optional((value) => value === 0 || value === 1 || value === 2 || value === 3 ? value : wrong());
+var priorityValue = (value) => value === 0 || value === 1 || value === 2 || value === 3 ? value : wrong();
+var priority = optional(priorityValue);
 var task = (value) => {
 	const v = record(value);
 	return {
@@ -227,6 +230,19 @@ var me = (value) => {
 		expiresAt: str(v.expiresAt)
 	};
 };
+/** The task of a change reply has only these fields. Only the version is used. */
+var changedTask = (value) => {
+	const v = record(value);
+	str(v.status);
+	nullable(priorityValue)(v.priority);
+	nullable(str)(v.dueDate);
+	list(str)(v.assigneeIds);
+	str(v.updatedAt);
+	return {
+		id: str(v.id),
+		version: str(v.version)
+	};
+};
 var givenAnswer = (value) => {
 	const v = record(value);
 	const answers = {};
@@ -244,6 +260,17 @@ var givenAnswer = (value) => {
 		answers,
 		comment: optional(str)(v.comment)
 	};
+};
+/** The answer in the reply of a write, which is complete: the one of `already_answered` may not be. */
+var storedAnswer = (v) => {
+	givenAnswer(v);
+	const by = record(v.answeredBy);
+	nullable(str)(by.name);
+	nullable(str)(v.comment);
+	for (const raw of Object.values(record(v.answers))) {
+		const entry = record(raw);
+		if (typeof entry.value !== "string" && typeof entry.comment !== "string") wrong();
+	}
 };
 function retryAfter(headers, now) {
 	const value = Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1]?.trim() ?? "";
@@ -400,10 +427,10 @@ function createAtollClient(deps) {
 		search: async (query) => pages("/tasks/search", "tasks", 50, task, byId, {}, `q=${encodeURIComponent(query)}&`),
 		updateTask: async ({ expected, taskId, version, change, key }) => call("PATCH", `/tasks/${uuid(taskId)}`, (value) => {
 			const v = record(value);
-			const changed = record(v.task);
+			const changed = changedTask(v.task);
 			if (changed.id !== taskId) wrong();
 			return {
-				version: str(changed.version),
+				version: changed.version,
 				repeated: bool(v.repeated)
 			};
 		}, { body: {
@@ -413,7 +440,11 @@ function createAtollClient(deps) {
 			changes: change
 		} }),
 		answer: async ({ expected, askId, revisionId, answers, key }) => call("POST", `/decisions/${uuid(askId)}/answer`, (value) => {
-			if (record(record(value).answer).askId !== askId) wrong();
+			const v = record(value);
+			const stored = record(v.answer);
+			if (stored.askId !== askId || stored.revisionId !== revisionId) wrong();
+			storedAnswer(stored);
+			bool(v.repeated);
 		}, { body: {
 			expected,
 			idempotencyKey: key,
@@ -600,6 +631,11 @@ var linkOf = (ref) => {
 		number: m[2]
 	} : null;
 };
+/** Whether a task reference, a task id or a link's, names this task. */
+var names = (ref, task) => {
+	const link = linkOf(ref);
+	return link ? String(task.number) === link.number && task.project?.slug === link.slug : task.id === ref;
+};
 function fieldOf(change) {
 	if (change.status !== void 0) return "status";
 	if (change.assigneeIds !== void 0) return "assignee";
@@ -726,6 +762,7 @@ function createSession(deps) {
 		...emptyData()
 	};
 	const listeners = /* @__PURE__ */ new Set();
+	const leaving = /* @__PURE__ */ new Set();
 	let stopped = false;
 	let generation = 0;
 	let connecting = -1;
@@ -738,8 +775,25 @@ function createSession(deps) {
 		const gen = generation;
 		return () => gen === generation && latest.get(name) === mine;
 	};
+	const forgottenTasks = /* @__PURE__ */ new Map();
+	const forgottenAsks = /* @__PURE__ */ new Map();
+	const taskForgotten = (task, since) => [...forgottenTasks].some(([ref, at]) => at > since && names(ref, task));
+	const askForgotten = (ask, since) => (forgottenAsks.get(ask.id) ?? 0) > since;
+	/** A page without what was forgotten after its read began. */
+	function stillShown(page, forgotten, since) {
+		const items = page.items.filter((item) => !forgotten(item, since));
+		return {
+			items,
+			total: page.total - (page.items.length - items.length)
+		};
+	}
+	/** The person is gone from here: not for offline, Atoll switched off or a stopped plugin. */
+	function left() {
+		for (const listener of [...leaving]) listener();
+	}
 	function set(patch) {
 		if (stopped) return;
+		if (patch.phase === "access_removed" || patch.phase === "no_read") left();
 		state = {
 			...state,
 			...patch
@@ -778,6 +832,8 @@ function createSession(deps) {
 	} });
 	function dropAll(phase) {
 		generation++;
+		forgottenTasks.clear();
+		forgottenAsks.clear();
 		set({
 			...emptyData(),
 			phase,
@@ -860,7 +916,10 @@ function createSession(deps) {
 		}
 		if (gen !== generation) return "failed";
 		answeredAt = now();
-		if (!samePerson(me, had)) return "other";
+		if (!samePerson(me, had)) {
+			left();
+			return "other";
+		}
 		if (!mayRead(me)) {
 			dropAll("no_read");
 			return "failed";
@@ -911,6 +970,7 @@ function createSession(deps) {
 				return;
 			}
 			if (status !== "saved") {
+				left();
 				const unreadable = status === "unreadable";
 				if (state.phase !== "not_connected") dropAll("not_connected");
 				if (state.codeUnreadable !== unreadable) set({ codeUnreadable: unreadable });
@@ -1017,11 +1077,13 @@ function createSession(deps) {
 			});
 			return;
 		}
+		left();
 		dropAll("not_connected");
 	}
-	async function loadList(name, read) {
+	async function loadList(name, read, forgotten = () => false) {
 		if (!state.me) return true;
 		const current = startRead(name);
+		const began = sequence;
 		const put = (patch) => set({ [name]: {
 			...state[name],
 			...patch
@@ -1037,8 +1099,7 @@ function createSession(deps) {
 				return false;
 			}
 			put({
-				items: page.items,
-				total: page.total,
+				...stillShown(page, forgotten, began),
 				loadedAt: now(),
 				loading: false,
 				failed: false
@@ -1059,13 +1120,14 @@ function createSession(deps) {
 			return kind !== "offline";
 		}
 	}
-	const loadDecisions = () => loadList("decisions", () => client.decisions());
-	const loadAssigned = () => loadList("assigned", () => client.assigned());
+	const loadDecisions = () => loadList("decisions", () => client.decisions(), askForgotten);
+	const loadAssigned = () => loadList("assigned", () => client.assigned(), taskForgotten);
 	const loadProjects = () => loadList("projects", () => client.projects());
 	async function loadBoard(background = false) {
 		const { projectId, closed } = state.board;
 		if (!state.me || !projectId) return true;
 		const current = startRead("board");
+		const began = sequence;
 		setBoard({ loading: true });
 		try {
 			const [statuses, page] = await Promise.all([client.statuses(projectId, { background }), client.board(projectId, closed, { background })]);
@@ -1076,11 +1138,11 @@ function createSession(deps) {
 				setBoard({ loading: false });
 				return false;
 			}
+			const shown = stillShown(page, taskForgotten, began);
 			setBoard({
 				statuses,
 				project: page.project,
-				items: page.items,
-				total: page.total,
+				...shown,
 				loading: false,
 				failed: false
 			});
@@ -1127,6 +1189,7 @@ function createSession(deps) {
 	const setQuery = (query) => setBoard({ query });
 	async function search(query) {
 		const current = startRead("search");
+		const began = sequence;
 		if (!state.me || !query) {
 			set({ search: {
 				query: "",
@@ -1147,7 +1210,7 @@ function createSession(deps) {
 			if (!current()) return true;
 			if (same) set({ search: {
 				query,
-				items: page.items,
+				items: stillShown(page, taskForgotten, began).items,
 				failed: false
 			} });
 			else set({ search: {
@@ -1200,6 +1263,7 @@ function createSession(deps) {
 		const due = Boolean(have?.retryAt && now() >= have.retryAt);
 		if (again ? !due || have.loading : have && (have.loading || !due && now() - have.at < CHIP_LIFE)) return;
 		const gen = generation;
+		const began = sequence;
 		setChip(ref, {
 			at: now(),
 			loading: true,
@@ -1207,7 +1271,8 @@ function createSession(deps) {
 		});
 		inTurn(async () => {
 			if (gen !== generation) return;
-			let task = have?.task;
+			let task = have?.task && taskForgotten(have.task, began) ? void 0 : have?.task;
+			const sent = sequence;
 			let retryAt;
 			try {
 				const found = await client.lookup(ref);
@@ -1219,7 +1284,13 @@ function createSession(deps) {
 				if (kindOf(error) === "limited") retryAt = retryAtOf(error);
 				if (readFailed(error, true) === "not_found") task = null;
 			}
-			if (gen === generation) setChip(ref, {
+			if (gen !== generation) return;
+			if (task && taskForgotten(task, sent)) {
+				const chips = { ...state.chips };
+				delete chips[ref];
+				return set({ chips });
+			}
+			setChip(ref, {
 				at: now(),
 				loading: false,
 				task,
@@ -1227,11 +1298,42 @@ function createSession(deps) {
 			});
 		});
 	}
+	/** Atoll does not show the task: nothing of it stays in a list, a chip or an opened task. */
+	function forgetTask(ref) {
+		forgottenTasks.set(ref, ++sequence);
+		const other = (task) => !names(ref, task);
+		const { assigned, board, search, chips, tasks } = state;
+		const mine = assigned.items?.filter(other) ?? null;
+		const onBoard = board.items?.filter(other) ?? null;
+		set({
+			assigned: {
+				...assigned,
+				items: mine,
+				total: assigned.total - ((assigned.items?.length ?? 0) - (mine?.length ?? 0))
+			},
+			board: {
+				...board,
+				items: onBoard,
+				total: board.total - ((board.items?.length ?? 0) - (onBoard?.length ?? 0))
+			},
+			search: {
+				...search,
+				items: search.items?.filter(other) ?? null
+			},
+			chips: Object.fromEntries(Object.entries(chips).filter(([, { task }]) => !task || other(task))),
+			tasks: Object.fromEntries(Object.entries(tasks).map(([key, entry]) => [key, !entry.detail || other(entry.detail.task) ? entry : {
+				...entry,
+				detail: null,
+				error: "not_found"
+			}]))
+		});
+	}
 	async function loadTask(ref) {
 		if (!state.me) return null;
 		const link = linkOf(ref);
 		const key = state.aliases[ref] ?? ref;
 		const current = startRead(`task:${key}`);
+		const began = sequence;
 		setTask(key, {
 			loading: true,
 			error: null
@@ -1246,6 +1348,14 @@ function createSession(deps) {
 				setTask(key, {
 					loading: false,
 					error: "offline"
+				});
+				return null;
+			}
+			if (taskForgotten(detail.task, began)) {
+				setTask(key, {
+					detail: null,
+					loading: false,
+					error: "not_found"
 				});
 				return null;
 			}
@@ -1277,6 +1387,7 @@ function createSession(deps) {
 			if (kind === "not_found") {
 				await confirm();
 				if (!current()) return null;
+				forgetTask(key);
 			}
 			setTask(key, {
 				loading: false,
@@ -1319,7 +1430,10 @@ function createSession(deps) {
 			if (gen !== generation) return;
 			const kind = kindOf(error);
 			if (kind === "access") return dropAll("access_removed");
-			if (kind === "wrong_owner") return connect();
+			if (kind === "wrong_owner") {
+				left();
+				return connect();
+			}
 			if (kind === "limited") return setSave(ref, field, {
 				...save,
 				status: again ? "unknown" : "limited",
@@ -1337,6 +1451,7 @@ function createSession(deps) {
 				await confirm();
 				if (gen !== generation) return;
 			}
+			if (kind === "not_found") forgetTask(request.taskId);
 			if (kind === "offline" || kind === "unknown") return;
 			const detail = await loadTask(ref);
 			const after = saveOf(ref, field);
@@ -1369,7 +1484,8 @@ function createSession(deps) {
 		await Promise.all([
 			loadTask(ref),
 			loadAssigned(),
-			state.board.items ? loadBoard() : true
+			state.board.items ? loadBoard() : true,
+			state.search.query ? search(state.search.query) : true
 		]);
 	}
 	const mayWrite = (ref, field) => state.phase === "connected" && !state.verifying && canEditField(state, ref, field) && !Object.values(taskOf(state, ref)?.saves ?? {}).some((s) => s.status === "saving");
@@ -1469,7 +1585,7 @@ function createSession(deps) {
 			const old = state.answers[id];
 			const moved = old.detail && old.detail.decision.revisionId !== detail.decision.revisionId;
 			const drafted = Object.keys(old.picks).length || Object.values(old.texts).some(Boolean);
-			let notice = old.notice;
+			let notice = old.notice?.kind === "not_found" ? null : old.notice;
 			if (detail.status === "answered") notice = {
 				kind: "answered",
 				by: detail.answeredBy?.name ?? "Someone",
@@ -1499,6 +1615,14 @@ function createSession(deps) {
 			if (kind === "not_found") {
 				await confirm();
 				if (!current()) return;
+				const { notice, send } = state.answers[id];
+				const waited = send || notice?.kind === "not_sent" || notice?.kind === "rejected";
+				forgetAsk(id);
+				return setDecision(id, {
+					...emptyDecision,
+					error: kind,
+					notice: waited ? { kind } : notice?.kind === "changed" ? null : notice
+				});
 			}
 			setDecision(id, {
 				loading: false,
@@ -1512,7 +1636,8 @@ function createSession(deps) {
 		if (checking) await checking;
 		if (gen !== generation) return;
 		const have = state.answers[id];
-		if (have?.notice && have.notice.kind !== "answered" && !have.send) setDecision(id, { notice: null });
+		const unsure = have?.notice?.kind === "not_found" && have.notice.unsure;
+		if (have?.notice && have.notice.kind !== "answered" && !unsure && !have.send) setDecision(id, { notice: null });
 		await loadDecision(id);
 	}
 	const draftable = (id) => {
@@ -1541,6 +1666,10 @@ function createSession(deps) {
 			total: total - 1
 		} });
 	};
+	const forgetAsk = (id) => {
+		forgottenAsks.set(id, ++sequence);
+		dropFromList(id);
+	};
 	async function post(id, sending, again) {
 		const gen = generation;
 		setDecision(id, {
@@ -1562,7 +1691,10 @@ function createSession(deps) {
 			if (gen !== generation) return;
 			const kind = kindOf(error);
 			if (kind === "access") return dropAll("access_removed");
-			if (kind === "wrong_owner") return connect();
+			if (kind === "wrong_owner") {
+				left();
+				return connect();
+			}
 			if (kind === "limited") {
 				const retryAt = retryAtOf(error);
 				if (again) return setDecision(id, { send: {
@@ -1579,13 +1711,28 @@ function createSession(deps) {
 					notice: { kind: "not_sent" }
 				});
 			}
+			if (kind === "not_found") {
+				await confirm();
+				if (gen !== generation) return;
+				startRead(`decision:${id}`);
+				setDecision(id, {
+					...emptyDecision,
+					notice: again ? {
+						kind,
+						unsure: true
+					} : { kind }
+				});
+				forgetAsk(id);
+				await loadDecisions();
+				return;
+			}
 			if (kind === "offline") goOffline();
-			if (kind === "unknown" || again && (kind === "offline" || kind === "forbidden" || kind === "no_action" || kind === "not_found")) {
+			if (kind === "unknown" || again && (kind === "offline" || kind === "forbidden" || kind === "needs_atoll" || kind === "no_action" || kind === "invalid")) {
 				setDecision(id, { send: {
 					...sending,
 					status: "unknown"
 				} });
-				if (kind === "no_action" || kind === "not_found") await confirm();
+				if (kind === "no_action") await confirm();
 				return;
 			}
 			if (kind === "offline") return setDecision(id, {
@@ -1636,7 +1783,7 @@ function createSession(deps) {
 				send: null,
 				notice: { kind: "rejected" }
 			});
-			if (kind !== "forbidden" && kind !== "needs_atoll" && kind !== "no_action" && kind !== "not_found") return setDecision(id, {
+			if (kind !== "forbidden" && kind !== "needs_atoll" && kind !== "no_action") return setDecision(id, {
 				send: null,
 				notice: { kind: "invalid" }
 			});
@@ -1644,11 +1791,11 @@ function createSession(deps) {
 				send: null,
 				notice: { kind }
 			});
-			if (kind === "no_action" || kind === "not_found") {
+			if (kind === "no_action") {
 				await confirm();
 				if (gen !== generation) return;
 			}
-			if (kind === "forbidden" || kind === "not_found") dropFromList(id);
+			if (kind === "forbidden") dropFromList(id);
 			await Promise.all([kind === "forbidden" || kind === "needs_atoll" ? loadDecision(id) : null, loadDecisions()]);
 			return;
 		}
@@ -1709,12 +1856,17 @@ function createSession(deps) {
 			};
 		},
 		snapshot: () => state,
+		/** Called when nothing that was kept for this person may stay. */
+		onLeave(listener) {
+			leaving.add(listener);
+		},
 		/** The plugin stops: drop everything, and send and show nothing more. */
 		dispose() {
 			unwatch();
 			dropAll("not_connected");
 			stopped = true;
 			listeners.clear();
+			leaving.clear();
 		},
 		check,
 		watch,
@@ -1743,7 +1895,7 @@ function createSession(deps) {
 }
 // src/me/styles.ts
 var styles = `
-.atoll-me{--am-text:var(--text-standard,CanvasText);--am-subtle:var(--text-subtle,#737373);--am-line:var(--border-standard,rgba(127,127,127,.28));--am-fill:var(--surface-inset,rgba(127,127,127,.12));--am-radius:8px;color:var(--am-text);font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;min-width:0;overflow-wrap:anywhere}
+.atoll-me{--am-text:var(--text-standard,CanvasText);--am-subtle:var(--text-subtle,light-dark(#737373,#a3a3a3));--am-line:var(--border-standard,rgba(127,127,127,.28));--am-fill:var(--surface-inset,rgba(127,127,127,.12));--am-radius:8px;color:var(--am-text);font-family:var(--font-sans,system-ui,sans-serif);font-size:14px;line-height:1.45;min-width:0;overflow-wrap:anywhere}
 .atoll-me *{box-sizing:border-box}
 .atoll-me.page{height:100%;overflow-y:auto;padding:18px 16px}
 .atoll-me .stack{display:flex;flex-direction:column;gap:12px;min-width:0;max-width:640px}
@@ -1760,7 +1912,7 @@ var styles = `
 .atoll-me .btn,.atoll-me .entry button{appearance:none;display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:8px 20px;border:0;border-radius:34px;background:var(--am-fill);color:var(--am-text);font-family:inherit;font-size:14px;font-weight:500;line-height:1.3;text-decoration:none;cursor:pointer}
 .atoll-me .btn.main,.atoll-me .entry button{background:var(--affordance-prominent,CanvasText);color:var(--text-on-prominent,Canvas)}
 .atoll-me .btn.sm{min-height:32px;padding:5px 14px}
-.atoll-me .btn.danger{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,#b4232a)}
+.atoll-me .btn.danger{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,light-dark(#b4232a,#ff9592))}
 .atoll-me .btn:disabled{opacity:.45;cursor:default}
 .atoll-me .lnk{display:inline-flex;align-items:center;font-size:13px;color:var(--am-subtle);text-underline-offset:2px}
 .atoll-me a{color:inherit}
@@ -1776,13 +1928,13 @@ var styles = `
 .atoll-me .meta b{font-weight:600}
 .atoll-me .acts{margin-top:8px}
 .atoll-me .dot{width:8px;height:8px;border-radius:99px;flex:none;display:inline-block}
-.atoll-me .late{color:var(--text-danger,#b4232a);font-weight:500}
+.atoll-me .late{color:var(--text-danger,light-dark(#b4232a,#ff9592));font-weight:500}
 .atoll-me .list{display:grid;gap:8px;grid-template-columns:minmax(0,1fr)}
 .atoll-me .grp{font-size:13px;font-weight:600;margin-top:4px}
 .atoll-me .grp span{font-weight:400;color:var(--am-subtle)}
 .atoll-me .note{border-radius:12px;padding:10px 12px;font-size:13px;background:var(--surface-inset,rgba(127,127,127,.06));border:1px solid var(--am-line)}
-.atoll-me .note.bad{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,#b4232a);border-color:transparent}
-.atoll-me .note.warn{background:rgba(245,158,11,.14);color:var(--text-warning,#8a5a00);border-color:transparent}
+.atoll-me .note.bad{background:var(--affordance-danger,rgba(220,38,38,.14));color:var(--text-danger,light-dark(#b4232a,#ff9592));border-color:transparent}
+.atoll-me .note.warn{background:rgba(245,158,11,.14);color:var(--text-warning,light-dark(#8a5a00,#ffe7b3));border-color:transparent}
 .atoll-me .note .btn{margin-top:8px}
 .atoll-me .steps{list-style:none;margin:0;padding:0;display:grid;gap:14px}
 .atoll-me .steps li{display:grid;grid-template-columns:26px minmax(0,1fr);gap:10px}
@@ -1792,8 +1944,8 @@ var styles = `
 .atoll-me .fields dt{font-size:12px;color:var(--am-subtle)}
 .atoll-me .fields dd{margin:0;min-width:0}
 .atoll-me .msg{margin-top:4px;font-size:12px}
-.atoll-me .ok{color:var(--text-success,#1e6a49)}
-.atoll-me .err{color:var(--text-danger,#b4232a)}
+.atoll-me .ok{color:var(--text-success,light-dark(#1e6a49,#7ce2b0))}
+.atoll-me .err{color:var(--text-danger,light-dark(#b4232a,#ff9592))}
 .atoll-me select,.atoll-me input[type=date],.atoll-me textarea{font-family:inherit;font-size:13px;color:inherit;background:var(--surface-base,transparent);border:1px solid var(--am-line);border-radius:6px;padding:5px 6px;max-width:100%}
 .atoll-me .pill{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--am-line);border-radius:999px;padding:0 0 0 10px}
 .atoll-me .pill button{appearance:none;border:0;background:none;color:inherit;font-family:inherit;font-size:16px;cursor:pointer;width:32px;height:32px;border-radius:99px}
@@ -2368,6 +2520,7 @@ function createScreens(React, deps) {
 			const more = "It does not need an answer any more.";
 			return /* @__PURE__ */ React.createElement("div", { className: "note warn" }, notice.afterSend ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, "Your answer was not sent."), " This question is closed. ", more) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("b", null, "This question is closed."), " ", more));
 		}
+		if (notice.kind === "not_found" && notice.unsure) return /* @__PURE__ */ React.createElement("div", { className: "note warn" }, /* @__PURE__ */ React.createElement("b", null, "We do not know if your answer was sent."), " This question is not in Atoll any more.");
 		const why = {
 			changed: "The question changed after you opened it. This is the new version.",
 			not_sent: held ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Too many changes in a short time.", waiting ? /* @__PURE__ */ React.createElement(React.Fragment, null, " Try again ", /* @__PURE__ */ React.createElement(Wait, { until: held }), ".") : null, " Your answer is still here.") : "Atoll did not take it. Your choice is still here.",
@@ -2412,6 +2565,7 @@ function createScreens(React, deps) {
 			const answered = notice?.kind === "answered" ? notice : null;
 			if (!detail) {
 				if (answered) return /* @__PURE__ */ React.createElement(React.Fragment, null, answered.answerText ? /* @__PURE__ */ React.createElement("div", { className: "note pre" }, /* @__PURE__ */ React.createElement("span", { className: "sub" }, answered.by, "'s answer"), /* @__PURE__ */ React.createElement("br", null), answered.answerText) : null, /* @__PURE__ */ React.createElement("div", { className: "row" }, toList));
+				if (notice?.kind === "not_found") return /* @__PURE__ */ React.createElement("div", { className: "row" }, toList);
 				if (entry?.error === "not_found") return /* @__PURE__ */ React.createElement("p", null, "This question was not found.");
 				if (entry?.error === "forbidden") return /* @__PURE__ */ React.createElement("p", null, "You cannot see this question.");
 				if (entry?.error === "offline") return null;
@@ -2797,27 +2951,44 @@ function createChips(React, deps) {
 // src/me/board.tsx
 var PROJECT_KEY = "com.vmgdigital.atoll.boardProjectId";
 var REFRESH_MS = 6e4;
-function readProject() {
+var ownerOf = (me) => `${me.member.id}/${me.organization.id}/`;
+function forgetProject() {
 	try {
-		return globalThis.localStorage?.getItem(PROJECT_KEY) || "";
+		globalThis.localStorage?.removeItem(PROJECT_KEY);
+	} catch {}
+}
+/** The project this person chose, or "". Any other stored value is removed. */
+function readProject(me) {
+	try {
+		const saved = globalThis.localStorage?.getItem(PROJECT_KEY);
+		if (!saved) return "";
+		if (saved.startsWith(ownerOf(me))) return saved.slice(ownerOf(me).length);
 	} catch {
 		return "";
 	}
+	forgetProject();
+	return "";
 }
-function writeProject(id) {
+function writeProject(me, id) {
 	try {
-		globalThis.localStorage?.setItem(PROJECT_KEY, id);
+		globalThis.localStorage?.setItem(PROJECT_KEY, ownerOf(me) + id);
 	} catch {}
 }
 function createBoard(React, deps) {
 	const { useEffect, useSyncExternalStore } = React;
 	const { session } = deps;
 	const { Dot, TaskCard } = deps.chips;
+	session.onLeave(forgetProject);
+	session.subscribe(() => {
+		const { me } = session.snapshot();
+		if (me) readProject(me);
+	});
 	return function Board({ open }) {
 		const state = useSyncExternalStore(session.subscribe, session.snapshot, session.snapshot);
 		const { board, search } = state;
 		const projects = state.projects.items ?? [];
-		const projectId = [board.projectId, readProject()].find((id) => projects.some((p) => p.id === id)) ?? projects[0]?.id;
+		const saved = state.me ? readProject(state.me) : "";
+		const projectId = [board.projectId, saved].find((id) => projects.some((p) => p.id === id)) ?? projects[0]?.id;
 		useEffect(() => {
 			if (projectId) session.showBoard(projectId, board.closed);
 		}, [
@@ -2877,7 +3048,7 @@ function createBoard(React, deps) {
 			value: projectId ?? "",
 			onChange: (e) => {
 				const id = e.currentTarget.value;
-				writeProject(id);
+				if (state.me) writeProject(state.me, id);
 				session.pickBoard(id, board.closed);
 			},
 			style: {
