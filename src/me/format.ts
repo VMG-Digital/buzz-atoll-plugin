@@ -45,6 +45,13 @@ export function dateTime(value: string, now: number): string {
   return isNaN(date.getTime()) ? value : `${shortDate(localDay(date), now)}, ${clock(value)}`;
 }
 
+/** "in 1 second", "in 20 seconds", and above 90 seconds "in 3 minutes". */
+export function waitText(ms: number): string {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  if (seconds > 90) return `in ${Math.ceil(seconds / 60)} minutes`;
+  return seconds === 1 ? "in 1 second" : `in ${seconds} seconds`;
+}
+
 export function longDate(value: string): string {
   const date = new Date(value);
   return isNaN(date.getTime()) ? value : `${date.getDate()} ${MONTHS[date.getMonth()]} ${date.getFullYear()}`;

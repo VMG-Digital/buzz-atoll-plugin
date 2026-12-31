@@ -2,33 +2,43 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { createFake, FAKE_NOW, SCENARIOS } from "./fake";
+import { createAtollClient } from "./atoll";
+import { createFakeServer, FAKE_NOW, ID } from "./fake-server";
+import { connectionFrom } from "./host";
+import { SCENARIOS } from "./scenarios";
 import { createScreens } from "./screens";
 import { createSession } from "./session";
 import { styles } from "./styles";
 
-afterEach(cleanup);
+const KEY = (n: number) => `invented-repeat-key-${n}`;
+// Buzz would have refused any request listed here.
+const worlds: { violations: string[] }[] = [];
+
+afterEach(() => {
+  cleanup();
+  for (const world of worlds.splice(0)) expect(world.violations).toEqual([]);
+});
 
 const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+const changes = (world: World) => world.control.bodies("updateTask").map((body) => body.changes);
+const writeKeys = (world: World, route: "updateTask" | "answer") => world.control.bodies(route).map((body) => body.idempotencyKey);
 
-function setup(options: Parameters<typeof createFake>[1] = {}) {
-  const fake = createFake(React, options);
+function setup(options: { code?: "saved" | "missing" | "unreadable" } = {}) {
+  const server = createFakeServer(React, options);
+  const client = createAtollClient({ request: server.host.request, now: () => FAKE_NOW });
+  const connection = connectionFrom(React, server.host)!;
   let keys = 0;
-  const session = createSession({
-    client: fake.client,
-    connection: fake.connection,
-    now: () => FAKE_NOW,
-    newKey: () => `key-${++keys}`,
-  });
+  const session = createSession({ client, connection, now: () => FAKE_NOW, newKey: () => KEY(++keys) });
   const opened: string[] = [];
   const screens = createScreens(React, {
     session,
-    client: fake.client,
-    connection: fake.connection,
+    client,
+    connection,
     openUrl: (url) => { opened.push(url); },
     now: () => FAKE_NOW,
   });
-  return { ...fake, session, screens, opened };
+  worlds.push(server.control);
+  return { ...server, client, connection, session, screens, opened };
 }
 
 type World = ReturnType<typeof setup>;
@@ -55,11 +65,11 @@ async function page(world: World = setup()) {
   return world;
 }
 async function taskView(world: World = setup()) {
-  await show(<world.screens.TaskView number={207} />);
+  await show(<world.screens.TaskView taskRef={ID.task207} />);
   return world;
 }
 async function question(world: World = setup()) {
-  await show(<world.screens.DecisionView id="d-214" />);
+  await show(<world.screens.DecisionView id={ID.d214} />);
   return world;
 }
 
@@ -79,7 +89,8 @@ describe("connect", () => {
     const world = await page(setup({ code: "missing" }));
     await click(button("Enter code"));
     expect(screen.getByRole("tab", { name: "My decisions 3" })).toBeTruthy();
-    expect(world.control.callsOf("me")).toHaveLength(1);
+    // One /me to connect, one to confirm whose lists were read.
+    expect(world.control.callsOf("me")).toHaveLength(2);
   });
 
   it("stays on the screen when entry is cancelled", async () => {
@@ -166,13 +177,13 @@ describe("Atoll page", () => {
     expect(screen.getAllByRole("button", { name: "Answer" })).toHaveLength(1);
     const links = screen.getAllByRole("link", { name: "Open in Atoll ↗" });
     expect(links).toHaveLength(2);
-    await click(links[0]);
+    await click(links[1]);
     expect(world.opened).toEqual(["https://atollhq.com/example/projects/website/issues/198"]);
   });
 
   it("says when there is nothing to decide", async () => {
     const world = setup();
-    world.control.decisions = [];
+    world.control.asks = [];
     await page(world);
     expect(text()).toContain("No decisions wait for you.");
     expect(screen.getByRole("tab", { name: "My decisions" })).toBeTruthy();
@@ -263,16 +274,16 @@ describe("task", () => {
     const world = await taskView();
     fireEvent.change(field("Status"), { target: { value: "review" } });
     await settle();
-    fireEvent.change(field("Add assignee"), { target: { value: "m-kim" } });
+    fireEvent.change(field("Add assignee"), { target: { value: ID.kim } });
     await settle();
     await click(button("Remove Robin Vale"));
     fireEvent.change(field("Priority"), { target: { value: "0" } });
     await settle();
     await click(button("Clear"));
-    expect(world.control.callsOf("updateTask").map((args) => args[1])).toEqual([
+    expect(changes(world)).toEqual([
       { status: "review" },
-      { assigneeIds: ["m-robin", "m-kim"] },
-      { assigneeIds: ["m-kim"] },
+      { assigneeIds: [ID.robin, ID.kim] },
+      { assigneeIds: [ID.kim] },
       { priority: 0 },
       { dueDate: null },
     ]);
@@ -305,7 +316,8 @@ describe("task", () => {
     expect(world.control.callsOf("updateTask")).toEqual([]);
     fireEvent.blur(due);
     await settle();
-    expect(world.control.callsOf("updateTask")).toEqual([[207, { dueDate: "2027-01-02" }, "key-1"]]);
+    expect(changes(world)).toEqual([{ dueDate: "2027-01-02" }]);
+    expect(writeKeys(world, "updateTask")).toEqual([KEY(1)]);
   });
 
   it("saves a typed date on Enter, and a picked date at once", async () => {
@@ -318,7 +330,7 @@ describe("task", () => {
     fireEvent.pointerDown(due);
     fireEvent.change(due, { target: { value: "2027-01-09" } });
     await settle();
-    expect(world.control.callsOf("updateTask").map((args) => args[1])).toEqual([{ dueDate: "2027-01-03" }, { dueDate: "2027-01-09" }]);
+    expect(changes(world)).toEqual([{ dueDate: "2027-01-03" }, { dueDate: "2027-01-09" }]);
   });
 
   it("goes back to the Atoll date when an unfinished date is left", async () => {
@@ -342,7 +354,7 @@ describe("task", () => {
     expect(field<HTMLInputElement>("Due date").value).toBe("2027-01-02");
     expect(field("Due date").disabled).toBe(true);
     await click(button("Check again"));
-    expect(world.control.callsOf("updateTask").map((args) => args[2])).toEqual(["key-1", "key-1"]);
+    expect(writeKeys(world, "updateTask")).toEqual([KEY(1), KEY(1)]);
     expect(text()).toContain("✓ Saved");
   });
 
@@ -355,7 +367,7 @@ describe("task", () => {
     expect(text()).toContain("Not saved. We checked in Atoll: the date is still 26 Dec.");
     expect(field<HTMLInputElement>("Due date").value).toBe("2026-12-26");
     await click(button("Try 2 Jan again"));
-    expect(world.control.callsOf("updateTask").map((args) => args[2])).toEqual(["key-1", "key-2"]);
+    expect(writeKeys(world, "updateTask")).toEqual([KEY(1), KEY(2)]);
   });
 
   it("turns the fields into text when Atoll refuses", async () => {
@@ -370,7 +382,7 @@ describe("task", () => {
 
   async function pickDue(world: World, kind: "changed" | "forbidden") {
     world.control.fail("updateTask", kind);
-    world.control.task(207).task.dueDate = "2027-01-02";
+    world.control.task(207).dueDate = "2027-01-02";
     fireEvent.pointerDown(field("Due date"));
     fireEvent.change(field("Due date"), { target: { value: "2027-01-02" } });
     await settle();
@@ -479,7 +491,7 @@ describe("decision", () => {
   it("shows the new version with nothing selected when it changed", async () => {
     const world = await question();
     await click(radio(/Each Monday/));
-    world.control.decision("d-214").decision.revision = 2;
+    world.control.decision(ID.d214).revision = 2;
     await click(button("Send answer"));
     expect(text()).toContain("Your answer was not sent. The question changed after you opened it. This is the new version.");
     expect(screen.getAllByRole<HTMLInputElement>("radio").some((r) => r.checked)).toBe(false);
@@ -505,7 +517,7 @@ describe("decision", () => {
     expect(text()).toContain("Your answerEach Monday");
     expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
     await click(button("Check again"));
-    expect(world.control.callsOf("answer").map((args) => args[3])).toEqual(["key-1", "key-1"]);
+    expect(writeKeys(world, "answer")).toEqual([KEY(1), KEY(1)]);
     expect(text()).toContain("✓ Answer sent");
   });
 
@@ -522,12 +534,12 @@ describe("decision", () => {
     expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
   });
 
-  it.each([["d-198", "You can approve only in Atoll."], ["d-176", "This question takes more than one choice."]])(
+  it.each([[ID.d198, "You can approve only in Atoll."], [ID.d176, "This question takes more than one choice."]])(
     "has no answer form for %s, also when opened directly",
     async (id, hint) => {
       const world = setup();
       // Even with questions in the reply, these stay without a form.
-      world.control.decision(id).questions = world.control.decision("d-214").questions;
+      world.control.decision(id).questions = world.control.decision(ID.d214).questions;
       await show(<world.screens.DecisionView id={id} />);
       expect(text()).toContain(hint);
       expect(screen.getByRole("link", { name: "Open in Atoll ↗" })).toBeTruthy();
@@ -590,7 +602,7 @@ describe("text from Atoll", () => {
   it("shows markup in a task as text", async () => {
     const world = setup();
     const detail = world.control.task(207);
-    detail.task.title = `${BAD} title`;
+    detail.title = `${BAD} title`;
     detail.description = `${BAD} description`;
     detail.labels = [`${BAD} label`];
     detail.comments[0].body = `${BAD} comment`;
@@ -602,11 +614,10 @@ describe("text from Atoll", () => {
 
   it("shows markup in a decision as text", async () => {
     const world = setup();
-    const detail = world.control.decision("d-214");
-    detail.decision.title = `${BAD} title`;
+    const detail = world.control.decision(ID.d214);
+    detail.title = `${BAD} title`;
     detail.body = `${BAD} body`;
-    const q = detail.questions[0];
-    if (q.type === "choice") q.options[0].label = `${BAD} option`;
+    detail.questions[0].options[0].label = `${BAD} option`;
     await question(world);
     for (const part of ["title", "body", "option"]) expect(text()).toContain(`${BAD} ${part}`);
     expect(document.querySelector("img")).toBeNull();
@@ -614,7 +625,7 @@ describe("text from Atoll", () => {
 
   it("does not link an address that is not https", async () => {
     const world = setup();
-    world.control.decision("d-198").decision.url = "javascript:alert(1)";
+    world.control.decision(ID.d198).url = "javascript:alert(1)";
     await page(world);
     for (const link of within(document.body).getAllByRole("link")) expect(link.getAttribute("href")).toMatch(/^https:/);
     expect(screen.getAllByRole("link", { name: "Open in Atoll ↗" })).toHaveLength(1);
@@ -639,8 +650,8 @@ describe("links", () => {
 
   it.each(bad)("shows no link for %s", async (_name, url) => {
     const world = setup();
-    world.control.decision("d-198").decision.url = url;
-    world.control.task(207).task.url = url;
+    world.control.decision(ID.d198).url = url;
+    world.control.task(207).url = url;
     await page(world);
     expect(atollLinks()).toHaveLength(1); // only d-176 is left
     cleanup();
@@ -650,7 +661,7 @@ describe("links", () => {
 
   it("opens an address at www.atollhq.com", async () => {
     const world = setup();
-    world.control.task(207).task.url = "https://www.atollhq.com/issues/207";
+    world.control.task(207).url = "https://www.atollhq.com/issues/207";
     await taskView(world);
     await click(atollLinks()[0]);
     expect(world.opened).toEqual(["https://www.atollhq.com/issues/207"]);

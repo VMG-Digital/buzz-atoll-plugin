@@ -1,35 +1,50 @@
 import * as React from "react";
-import { describe, expect, it } from "vitest";
-import { createFake, FAKE_NOW } from "./fake";
+import { afterEach, describe, expect, it } from "vitest";
+import { createAtollClient } from "./atoll";
+import { createFakeServer, FAKE_NOW, ID, type Route } from "./fake-server";
 import { completeDate, groupAssigned } from "./format";
+import { connectionFrom } from "./host";
 import { canEdit, createSession } from "./session";
 import type { Task, TaskChange } from "./types";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-function setup(options: Parameters<typeof createFake>[1] = {}) {
-  const fake = createFake(React, options);
+const KEY = (n: number) => `invented-repeat-key-${n}`;
+
+function setup(options: { code?: "saved" | "missing" | "unreadable" } = {}) {
   let keys = 0;
   let time = FAKE_NOW;
-  const session = createSession({
-    client: fake.client,
-    connection: fake.connection,
-    now: () => time,
-    newKey: () => `key-${++keys}`,
-  });
-  return { ...fake, session, state: session.snapshot, later: (ms: number) => { time += ms; } };
+  const server = createFakeServer(React, { ...options, now: () => time });
+  const client = createAtollClient({ request: server.host.request, now: () => time });
+  const connection = connectionFrom(React, server.host)!;
+  const session = createSession({ client, connection, now: () => time, newKey: () => KEY(++keys) });
+  worlds.push(server.control);
+  return { ...server, client, connection, session, state: session.snapshot, later: (ms: number) => { time += ms; } };
 }
+
+// Buzz would have refused any request listed here.
+const worlds: { violations: string[] }[] = [];
+afterEach(() => {
+  for (const world of worlds.splice(0)) expect(world.violations).toEqual([]);
+});
+
+/** What was sent: task changes as [task id, changes, key], answers as [ask id, answers, key]. */
+const changesSent = (world: World) =>
+  world.control.callsOf("updateTask").map((c) => [c.ref, c.body.changes, c.body.idempotencyKey]);
+const answersSent = (world: World) =>
+  world.control.callsOf("answer").map((c) => [c.ref, c.body.answers, c.body.idempotencyKey]);
+const reads = (world: World, route: Route) => world.control.callsOf(route).map((c) => c.ref);
 
 async function connected() {
   const world = setup();
   await world.session.check();
-  await world.session.openTask(207);
+  await world.session.openTask(ID.task207);
   return world;
 }
 
 async function onDecision() {
   const world = await connected();
-  await world.session.openDecision("d-214");
+  await world.session.openDecision(ID.d214);
   return world;
 }
 
@@ -81,11 +96,11 @@ describe("connection", () => {
     expect(world.state().assigned.items).toHaveLength(4);
   });
 
-  it.each(["access", "forbidden"] as const)("shows access removed when the saved code is refused (%s)", async (kind) => {
+  it("shows access removed when the saved code is refused", async () => {
     const world = setup({ code: "missing" });
     await world.session.check();
     world.control.code = "saved";
-    world.control.fail("me", kind);
+    world.control.fail("me", "access");
     await world.session.entryResult("saved");
     expect(world.state().phase).toBe("access_removed");
     expectNoData(world);
@@ -140,14 +155,14 @@ describe("connection", () => {
     ["me", (w) => w.session.reload()],
     ["decisions", (w) => w.session.reload()],
     ["assigned", (w) => w.session.reload()],
-    ["task", (w) => w.session.openTask(207)],
-    ["updateTask", (w) => w.session.changeTask(207, { priority: 0 })],
-    ["decision", (w) => w.session.openDecision("d-198")],
-    ["answer", (w) => { w.session.choose("d-214", "q1", { value: "daily" }); return w.session.send("d-214"); }],
+    ["task", (w) => w.session.openTask(ID.task207)],
+    ["updateTask", (w) => w.session.changeTask(ID.task207, { priority: 0 })],
+    ["decision", (w) => w.session.openDecision(ID.d198)],
+    ["answer", (w) => { w.session.choose(ID.d214, "q1", "daily"); return w.session.send(ID.d214); }],
   ];
   it.each(uses)("clears all data when %s reports lost access", async (method, use) => {
     const world = await onDecision();
-    world.control.fail(method as never, "access");
+    world.control.fail(method as Route, "access");
     await use(world);
     await flush();
     expect(world.state().phase).toBe("access_removed");
@@ -168,7 +183,7 @@ describe("connection", () => {
     await world.session.disconnect();
     expect(world.state()).toMatchObject({ phase: "connected", disconnectFailed: true, disconnecting: false });
     expect(world.state().assigned.items).toHaveLength(4);
-    expect(world.state().tasks[207].detail).not.toBeNull();
+    expect(world.state().tasks[ID.task207].detail).not.toBeNull();
   });
 
   it("drops a reply that arrives after disconnect", async () => {
@@ -176,7 +191,7 @@ describe("connection", () => {
     const releaseList = world.control.hold("assigned");
     const releaseTask = world.control.hold("task");
     const releaseDecision = world.control.hold("decision");
-    const pending = [world.session.reload(), world.session.openTask(207), world.session.openDecision("d-214")];
+    const pending = [world.session.reload(), world.session.openTask(ID.task207), world.session.openDecision(ID.d214)];
     await flush();
     await world.session.disconnect();
     releaseList();
@@ -191,7 +206,7 @@ describe("connection", () => {
     const world = await connected();
     const releaseTask = world.control.hold("task");
     const releaseList = world.control.hold("assigned");
-    const late = [world.session.openTask(211), world.session.reload()];
+    const late = [world.session.openTask(ID.task211), world.session.reload()];
     await flush();
     world.control.person = "kim";
     await world.session.entryResult("saved");
@@ -210,16 +225,16 @@ describe("connection", () => {
     expect(world.state().me?.member.name).toBe("Kim Sand");
     expect(world.state().tasks).toEqual({});
     expect(world.state().answers).toEqual({});
-    expect(world.state().decisions.items?.map((d) => d.id)).toEqual(["d-230"]);
+    expect(world.state().decisions.items?.map((d) => d.id)).toEqual([ID.d230]);
   });
 
   it("ignores a late lost-access error from the earlier connection", async () => {
     const world = await connected();
     world.control.fail("task", "access");
     const release = world.control.hold("task");
-    const late = world.session.openTask(211);
+    const late = world.session.openTask(ID.task211);
     await flush();
-    expect(world.control.callsOf("task")).toContainEqual([211]);
+    expect(reads(world, "task")).toContain(ID.task211);
     await world.session.entryResult("saved");
     release();
     await late;
@@ -238,29 +253,29 @@ describe("a code replaced in Buzz's settings", () => {
     expect(world.state().tasks).toEqual({});
     expect(world.state().answers).toEqual({});
     expect(world.state().assigned.items?.map((t) => t.key)).toEqual(["EX-220"]);
-    expect(world.state().decisions.items?.map((d) => d.id)).toEqual(["d-230"]);
+    expect(world.state().decisions.items?.map((d) => d.id)).toEqual([ID.d230]);
   });
 
   it("treats the same member in another organization as another person", async () => {
     const world = await onDecision();
-    const me = world.client.me;
-    world.client.me = async () => ({ ...(await me()), organization: { id: "o-other", name: "Other", slug: "other" } });
+    world.control.organizationId = ID.second;
     await world.session.check();
-    expect(world.state().me?.organization.id).toBe("o-other");
+    expect(world.state().me?.organization.id).toBe(ID.second);
     expect(world.state().tasks).toEqual({});
     expect(world.state().answers).toEqual({});
   });
 
   it("keeps drafts and lists for the same person", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { other: true });
-    world.session.describe("d-214", "q1", "Each Friday");
+    world.session.choose(ID.d214, "q1", "other");
+    world.session.describe(ID.d214, "q1", "Each Friday");
     const before = world.state();
+    const meBefore = world.control.callsOf("me").length;
     const phases: string[] = [];
     world.session.subscribe(() => phases.push(world.state().phase));
     await world.session.check();
     const after = world.state();
-    expect(world.control.callsOf("me")).toHaveLength(2);
+    expect(world.control.callsOf("me").length).toBe(meBefore + 1);
     expect(after.epoch).toBe(before.epoch);
     expect(after.tasks).toBe(before.tasks);
     expect(after.answers).toBe(before.answers);
@@ -274,17 +289,17 @@ describe("a code replaced in Buzz's settings", () => {
     world.control.actions = ["read"];
     await world.session.check();
     expect(world.state().me?.actions).toEqual(["read"]);
-    expect(canEdit(world.state(), 207)).toBe(false);
-    await world.session.changeTask(207, { priority: 0 });
-    world.session.choose("d-214", "q1", { value: "daily" });
-    await world.session.send("d-214");
+    expect(canEdit(world.state(), ID.task207)).toBe(false);
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    world.session.choose(ID.d214, "q1", "daily");
+    await world.session.send(ID.d214);
     expect(world.control.callsOf("updateTask")).toEqual([]);
     expect(world.control.callsOf("answer")).toEqual([]);
   });
 
-  it.each(["access", "forbidden"] as const)("drops all data when the new code is refused (%s)", async (kind) => {
+  it("drops all data when the new code is refused", async () => {
     const world = await onDecision();
-    world.control.fail("me", kind);
+    world.control.fail("me", "access");
     await world.session.check();
     expect(world.state().phase).toBe("access_removed");
     expectNoData(world);
@@ -296,7 +311,7 @@ describe("a code replaced in Buzz's settings", () => {
     await world.session.check();
     expect(world.state().phase).toBe("offline");
     expect(world.state().assigned.items).toHaveLength(4);
-    await world.session.changeTask(207, { priority: 0 });
+    await world.session.changeTask(ID.task207, { priority: 0 });
     expect(world.control.callsOf("updateTask")).toEqual([]);
   });
 
@@ -312,23 +327,23 @@ describe("a code replaced in Buzz's settings", () => {
   });
 
   const writes: [string, "updateTask" | "answer", (w: World) => Promise<void>, (w: World) => Promise<unknown>][] = [
-    ["changeTask", "updateTask", async () => {}, (w) => w.session.changeTask(207, { priority: 0 })],
+    ["changeTask", "updateTask", async () => {}, (w) => w.session.changeTask(ID.task207, { priority: 0 })],
     ["checkTask", "updateTask",
-      async (w) => { w.control.fail("updateTask", "unknown"); await w.session.changeTask(207, { priority: 0 }); },
-      (w) => w.session.checkTask(207, "priority")],
+      async (w) => { w.control.fail("updateTask", "unknown"); await w.session.changeTask(ID.task207, { priority: 0 }); },
+      (w) => w.session.checkTask(ID.task207, "priority")],
     ["retryTask", "updateTask",
-      async (w) => { w.control.fail("updateTask", "changed"); await w.session.changeTask(207, { priority: 0 }); },
-      (w) => w.session.retryTask(207, "priority")],
+      async (w) => { w.control.fail("updateTask", "changed"); await w.session.changeTask(ID.task207, { priority: 0 }); },
+      (w) => w.session.retryTask(ID.task207, "priority")],
     ["send", "answer",
-      async (w) => { w.session.choose("d-214", "q1", { value: "daily" }); },
-      (w) => w.session.send("d-214")],
+      async (w) => { w.session.choose(ID.d214, "q1", "daily"); },
+      (w) => w.session.send(ID.d214)],
     ["checkAnswer", "answer",
       async (w) => {
-        w.session.choose("d-214", "q1", { value: "daily" });
+        w.session.choose(ID.d214, "q1", "daily");
         w.control.fail("answer", "unknown");
-        await w.session.send("d-214");
+        await w.session.send(ID.d214);
       },
-      (w) => w.session.checkAnswer("d-214")],
+      (w) => w.session.checkAnswer(ID.d214)],
   ];
   it.each(writes)("does not start %s while the check runs", async (_name, method, prepare, run) => {
     const world = await onDecision();
@@ -349,7 +364,7 @@ describe("a code replaced in Buzz's settings", () => {
   it("allows writes again after the check", async () => {
     const world = await onDecision();
     await world.session.check();
-    await world.session.changeTask(207, { priority: 0 });
+    await world.session.changeTask(ID.task207, { priority: 0 });
     expect(world.control.callsOf("updateTask")).toHaveLength(1);
   });
 
@@ -357,22 +372,22 @@ describe("a code replaced in Buzz's settings", () => {
     const world = await connected();
     const release = world.control.hold("me");
     const checked = world.session.check();
-    const opened = [world.session.openTask(211), world.session.openDecision("d-214")];
+    const opened = [world.session.openTask(ID.task211), world.session.openDecision(ID.d214)];
     await flush();
-    expect(world.control.callsOf("task")).toEqual([[207]]);
+    expect(reads(world, "task")).toEqual([ID.task207]);
     expect(world.control.callsOf("decision")).toEqual([]);
     release();
     await Promise.all([checked, ...opened]);
-    expect(world.state().tasks[211].detail?.task.key).toBe("EX-211");
-    expect(world.state().answers["d-214"].detail?.decision.id).toBe("d-214");
+    expect(world.state().tasks[ID.task211].detail?.task.key).toBe("EX-211");
+    expect(world.state().answers[ID.d214].detail?.decision.id).toBe(ID.d214);
   });
 
   it("loads nothing for a view opened for the earlier person", async () => {
     const world = await connected();
     world.control.person = "kim";
     const checked = world.session.check();
-    await Promise.all([checked, world.session.openTask(211), world.session.openDecision("d-214")]);
-    expect(world.control.callsOf("task")).toEqual([[207]]);
+    await Promise.all([checked, world.session.openTask(ID.task211), world.session.openDecision(ID.d214)]);
+    expect(reads(world, "task")).toEqual([ID.task207]);
     expect(world.control.callsOf("decision")).toEqual([]);
     expect(world.state().tasks).toEqual({});
     expect(world.state().answers).toEqual({});
@@ -380,8 +395,9 @@ describe("a code replaced in Buzz's settings", () => {
 
   it("keeps one check in flight", async () => {
     const world = await connected();
+    const before = world.control.callsOf("me").length;
     await Promise.all([world.session.check(), world.session.check()]);
-    expect(world.control.callsOf("me")).toHaveLength(2);
+    expect(world.control.callsOf("me")).toHaveLength(before + 1);
   });
 
   it("drops the reply of a check that a disconnect overtook", async () => {
@@ -413,9 +429,9 @@ describe("offline", () => {
     expect(world.state().decisions.items).toHaveLength(3);
     expect(world.state().assigned.items).toHaveLength(4);
     expect(world.state().assigned.loadedAt).toBe(world.loadedAt);
-    world.session.choose("d-214", "q1", { value: "daily" });
-    await world.session.send("d-214");
-    await world.session.changeTask(207, { priority: 0 });
+    world.session.choose(ID.d214, "q1", "daily");
+    await world.session.send(ID.d214);
+    await world.session.changeTask(ID.task207, { priority: 0 });
     expect(world.control.callsOf("answer")).toEqual([]);
     expect(world.control.callsOf("updateTask")).toEqual([]);
   });
@@ -440,153 +456,153 @@ describe("offline", () => {
 describe("task changes", () => {
   const changes: [string, TaskChange, object][] = [
     ["status", { status: "review" }, { status: "review", statusLabel: "Review" }],
-    ["assignee", { assigneeIds: ["m-robin", "m-kim"] }, { assignees: [{ id: "m-robin" }, { id: "m-kim" }] }],
+    ["assignee", { assigneeIds: [ID.robin, ID.kim] }, { assignees: [{ id: ID.robin }, { id: ID.kim }] }],
     ["priority", { priority: 0 }, { priority: 0 }],
     ["due", { dueDate: "2027-01-02" }, { dueDate: "2027-01-02" }],
     ["due", { dueDate: null }, { dueDate: null }],
   ];
   it.each(changes)("saves %s once with only that field", async (field, change, result) => {
     const world = await connected();
-    await Promise.all([world.session.changeTask(207, change), world.session.changeTask(207, change)]);
-    expect(world.control.callsOf("updateTask")).toEqual([[207, change, "key-1"]]);
-    expect(world.state().tasks[207].saves[field as "due"]?.status).toBe("saved");
-    expect(world.state().tasks[207].detail?.task).toMatchObject(result);
+    await Promise.all([world.session.changeTask(ID.task207, change), world.session.changeTask(ID.task207, change)]);
+    expect(changesSent(world)).toEqual([[ID.task207, change, KEY(1)]]);
+    expect(world.state().tasks[ID.task207].saves[field as "due"]?.status).toBe("saved");
+    expect(world.state().tasks[ID.task207].detail?.task).toMatchObject(result);
   });
 
   it("does not send a value the task already has, or half a date", async () => {
     const world = await connected();
-    await world.session.changeTask(207, { status: "in_progress" });
-    await world.session.changeTask(207, { assigneeIds: ["m-robin"] });
-    await world.session.changeTask(207, { dueDate: "0202-01-02" });
-    await world.session.changeTask(207, { dueDate: "2027-02-30" });
+    await world.session.changeTask(ID.task207, { status: "in_progress" });
+    await world.session.changeTask(ID.task207, { assigneeIds: [ID.robin] });
+    await world.session.changeTask(ID.task207, { dueDate: "0202-01-02" });
+    await world.session.changeTask(ID.task207, { dueDate: "2027-02-30" });
     expect(world.control.callsOf("updateTask")).toEqual([]);
   });
 
   it("says saved only after Atoll confirms, and blocks the other fields", async () => {
     const world = await connected();
     const release = world.control.hold("updateTask");
-    const saving = world.session.changeTask(207, { status: "review" });
+    const saving = world.session.changeTask(ID.task207, { status: "review" });
     await flush();
-    expect(world.state().tasks[207].saves.status?.status).toBe("saving");
-    expect(world.state().tasks[207].detail?.task.status).toBe("in_progress");
-    await world.session.changeTask(207, { priority: 0 });
+    expect(world.state().tasks[ID.task207].saves.status?.status).toBe("saving");
+    expect(world.state().tasks[ID.task207].detail?.task.status).toBe("in_progress");
+    await world.session.changeTask(ID.task207, { priority: 0 });
     expect(world.control.callsOf("updateTask")).toHaveLength(1);
     release();
     await saving;
-    expect(world.state().tasks[207].saves.status?.status).toBe("saved");
-    expect(world.state().tasks[207].detail?.task.status).toBe("review");
+    expect(world.state().tasks[ID.task207].saves.status?.status).toBe("saved");
+    expect(world.state().tasks[ID.task207].detail?.task.status).toBe("review");
   });
 
   it("repeats an unknown change with the same key", async () => {
     const world = await connected();
     world.control.fail("updateTask", "unknown", { applied: true });
-    await world.session.changeTask(207, { dueDate: "2027-01-02" });
-    expect(world.state().tasks[207].saves.due?.status).toBe("unknown");
-    await world.session.changeTask(207, { dueDate: "2027-01-09" });
-    await world.session.openTask(207);
-    expect(world.state().tasks[207].saves.due?.status).toBe("unknown");
-    await world.session.checkTask(207, "due");
-    const sent = [207, { dueDate: "2027-01-02" }, "key-1"];
-    expect(world.control.callsOf("updateTask")).toEqual([sent, sent]);
-    expect(world.state().tasks[207].saves.due?.status).toBe("saved");
-    expect(world.control.task(207).task.version).toBe(2);
+    await world.session.changeTask(ID.task207, { dueDate: "2027-01-02" });
+    expect(world.state().tasks[ID.task207].saves.due?.status).toBe("unknown");
+    await world.session.changeTask(ID.task207, { dueDate: "2027-01-09" });
+    await world.session.openTask(ID.task207);
+    expect(world.state().tasks[ID.task207].saves.due?.status).toBe("unknown");
+    await world.session.checkTask(ID.task207, "due");
+    const sent = [ID.task207, { dueDate: "2027-01-02" }, KEY(1)];
+    expect(changesSent(world)).toEqual([sent, sent]);
+    expect(world.state().tasks[ID.task207].saves.due?.status).toBe("saved");
+    expect(world.control.task(207).version).toBe(2);
   });
 
   it("keeps an unknown change unknown when the repeat finds Atoll offline", async () => {
     const world = await connected();
     world.control.fail("updateTask", "unknown");
-    await world.session.changeTask(207, { priority: 0 });
+    await world.session.changeTask(ID.task207, { priority: 0 });
     world.control.fail("updateTask", "offline");
-    await world.session.checkTask(207, "priority");
+    await world.session.checkTask(ID.task207, "priority");
     expect(world.state().phase).toBe("offline");
-    expect(world.state().tasks[207].saves.priority).toMatchObject({ status: "unknown", key: "key-1" });
+    expect(world.state().tasks[ID.task207].saves.priority).toMatchObject({ status: "unknown", request: { key: KEY(1) } });
     await world.session.reload();
-    await world.session.checkTask(207, "priority");
-    expect(world.control.callsOf("updateTask").map((args) => args[2])).toEqual(["key-1", "key-1", "key-1"]);
-    expect(world.state().tasks[207].saves.priority?.status).toBe("saved");
+    await world.session.checkTask(ID.task207, "priority");
+    expect(changesSent(world).map((args) => args[2])).toEqual([KEY(1), KEY(1), KEY(1)]);
+    expect(world.state().tasks[ID.task207].saves.priority?.status).toBe("saved");
   });
 
   it("treats an unexpected error on a write as unknown", async () => {
     const world = await connected();
     world.client.updateTask = async () => { throw new TypeError("boom"); };
-    await world.session.changeTask(207, { priority: 0 });
-    expect(world.state().tasks[207].saves.priority?.status).toBe("unknown");
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(world.state().tasks[ID.task207].saves.priority?.status).toBe("unknown");
   });
 
   it("reads the task again after a definite failure, and retries with a new key", async () => {
     const world = await connected();
     world.control.fail("updateTask", "changed");
-    await world.session.changeTask(207, { dueDate: "2027-01-02" });
-    expect(world.state().tasks[207].saves.due).toMatchObject({ status: "failed", checked: true });
-    expect(world.state().tasks[207].detail?.task.dueDate).toBe("2026-12-26");
-    await world.session.retryTask(207, "due");
-    expect(world.control.callsOf("updateTask").map((args) => args[2])).toEqual(["key-1", "key-2"]);
-    expect(world.state().tasks[207].detail?.task.dueDate).toBe("2027-01-02");
+    await world.session.changeTask(ID.task207, { dueDate: "2027-01-02" });
+    expect(world.state().tasks[ID.task207].saves.due).toMatchObject({ status: "failed", checked: true });
+    expect(world.state().tasks[ID.task207].detail?.task.dueDate).toBe("2026-12-26");
+    await world.session.retryTask(ID.task207, "due");
+    expect(changesSent(world).map((args) => args[2])).toEqual([KEY(1), KEY(2)]);
+    expect(world.state().tasks[ID.task207].detail?.task.dueDate).toBe("2027-01-02");
   });
 
   it("does not claim to have checked when the task cannot be read", async () => {
     const world = await connected();
     world.control.fail("updateTask", "changed");
     world.control.fail("task", "not_found");
-    await world.session.changeTask(207, { priority: 0 });
-    expect(world.state().tasks[207].saves.priority).toMatchObject({ status: "failed", checked: false });
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(world.state().tasks[ID.task207].saves.priority).toMatchObject({ status: "failed", checked: false });
   });
 
   it("goes offline on a write Atoll did not take", async () => {
     const world = await connected();
     world.control.fail("updateTask", "offline");
-    await world.session.changeTask(207, { priority: 0 });
+    await world.session.changeTask(ID.task207, { priority: 0 });
     expect(world.state().phase).toBe("offline");
-    expect(world.state().tasks[207].saves.priority).toMatchObject({ status: "failed", checked: false });
+    expect(world.state().tasks[ID.task207].saves.priority).toMatchObject({ status: "failed", checked: false });
   });
 
   it("retries only the person's own assignee change", async () => {
     const world = await connected();
     world.control.fail("updateTask", "changed");
-    world.control.task(207).task.assignees.push({ id: "m-scout", name: "Scout", type: "agent" });
-    await world.session.changeTask(207, { assigneeIds: ["m-robin", "m-kim"] });
-    await world.session.retryTask(207, "assignee");
-    expect(world.control.callsOf("updateTask")[1][1]).toEqual({ assigneeIds: ["m-robin", "m-scout", "m-kim"] });
+    world.control.task(207).assignees.push(ID.scout);
+    await world.session.changeTask(ID.task207, { assigneeIds: [ID.robin, ID.kim] });
+    await world.session.retryTask(ID.task207, "assignee");
+    expect(changesSent(world)[1][1]).toEqual({ assigneeIds: [ID.robin, ID.scout, ID.kim] });
   });
 
   it("makes the task read only when Atoll refuses", async () => {
     const world = await connected();
     world.control.fail("updateTask", "forbidden");
-    await world.session.changeTask(207, { priority: 0 });
-    expect(world.state().tasks[207].saves.priority?.status).toBe("forbidden");
-    expect(canEdit(world.state(), 207)).toBe(false);
-    await world.session.changeTask(207, { status: "done" });
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(world.state().tasks[ID.task207].saves.priority?.status).toBe("forbidden");
+    expect(canEdit(world.state(), ID.task207)).toBe(false);
+    await world.session.changeTask(ID.task207, { status: "done" });
     expect(world.control.callsOf("updateTask")).toHaveLength(1);
   });
 
   it("never says saved for a change Atoll refused, even when the value matches", async () => {
     const world = await connected();
     world.control.fail("updateTask", "forbidden");
-    world.control.task(207).task.priority = 0;
-    await world.session.changeTask(207, { priority: 0 });
-    expect(world.state().tasks[207].detail?.task.priority).toBe(0);
-    expect(world.state().tasks[207].saves.priority?.status).toBe("forbidden");
+    world.control.task(207).priority = 0;
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(world.state().tasks[ID.task207].detail?.task.priority).toBe(0);
+    expect(world.state().tasks[ID.task207].saves.priority?.status).toBe("forbidden");
   });
 
   it.each(["changed", "not_found"] as const)("keeps a refused change (%s) not saved when the value matches, with no retry", async (kind) => {
     const world = await connected();
     world.control.fail("updateTask", kind);
-    world.control.task(207).task.priority = 0;
-    await world.session.changeTask(207, { priority: 0 });
-    expect(world.state().tasks[207].saves.priority).toMatchObject({ status: "failed", checked: true, same: true });
-    await world.session.retryTask(207, "priority");
+    world.control.task(207).priority = 0;
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(world.state().tasks[ID.task207].saves.priority).toMatchObject({ status: "failed", checked: true, same: true });
+    await world.session.retryTask(ID.task207, "priority");
     expect(world.control.callsOf("updateTask")).toHaveLength(1);
   });
 
   it("does not check an unknown change again once edit permission is gone", async () => {
     const world = await connected();
     world.control.fail("updateTask", "unknown");
-    await world.session.changeTask(207, { priority: 0 });
+    await world.session.changeTask(ID.task207, { priority: 0 });
     world.control.actions = ["read"];
     await world.session.check();
-    await world.session.checkTask(207, "priority");
+    await world.session.checkTask(ID.task207, "priority");
     expect(world.control.callsOf("updateTask")).toHaveLength(1);
-    expect(world.state().tasks[207].saves.priority?.status).toBe("unknown");
+    expect(world.state().tasks[ID.task207].saves.priority?.status).toBe("unknown");
   });
 
   it.each(["action", "task"])("writes nothing without permission (%s)", async (missing) => {
@@ -594,9 +610,9 @@ describe("task changes", () => {
     if (missing === "action") world.control.actions = ["read"];
     else world.control.task(207).canEdit = false;
     await world.session.check();
-    await world.session.openTask(207);
-    await world.session.changeTask(207, { priority: 0 });
-    expect(canEdit(world.state(), 207)).toBe(false);
+    await world.session.openTask(ID.task207);
+    await world.session.changeTask(ID.task207, { priority: 0 });
+    expect(canEdit(world.state(), ID.task207)).toBe(false);
     expect(world.control.callsOf("updateTask")).toEqual([]);
   });
 });
@@ -604,120 +620,120 @@ describe("task changes", () => {
 describe("decisions", () => {
   it("sends nothing until there is an answer", async () => {
     const world = await onDecision();
-    expect(world.state().answers["d-214"].picks).toEqual({});
-    await world.session.send("d-214");
-    world.session.choose("d-214", "q1", { other: true });
-    world.session.describe("d-214", "q1", "   \n ");
-    await world.session.send("d-214");
-    world.session.choose("d-214", "q1", { value: "not an option" });
-    await world.session.send("d-214");
+    expect(world.state().answers[ID.d214].picks).toEqual({});
+    await world.session.send(ID.d214);
+    world.session.choose(ID.d214, "q1", "other");
+    world.session.describe(ID.d214, "q1", "   \n ");
+    await world.session.send(ID.d214);
+    world.session.choose(ID.d214, "q1", "not an option");
+    await world.session.send(ID.d214);
     expect(world.control.callsOf("answer")).toEqual([]);
   });
 
   it("trims the text of Other", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { other: true });
-    world.session.describe("d-214", "q1", "  Each Friday  ");
-    await world.session.send("d-214");
-    expect(world.control.callsOf("answer")).toEqual([["d-214", 1, [{ questionId: "q1", other: "Each Friday" }], "key-1"]]);
+    world.session.choose(ID.d214, "q1", "other");
+    world.session.describe(ID.d214, "q1", "  Each Friday  ");
+    await world.session.send(ID.d214);
+    expect(answersSent(world)).toEqual([[ID.d214, { q1: { value: "other", comment: "Each Friday" } }, KEY(1)]]);
   });
 
   it("sends a text answer", async () => {
     const world = setup();
     world.control.person = "kim";
     await world.session.check();
-    await world.session.openDecision("d-230");
-    world.session.describe("d-230", "q1", " Monday ");
-    await world.session.send("d-230");
-    expect(world.control.callsOf("answer")[0][2]).toEqual([{ questionId: "q1", value: "Monday" }]);
+    await world.session.openDecision(ID.d230);
+    world.session.describe(ID.d230, "q1", " Monday ");
+    await world.session.send(ID.d230);
+    expect(answersSent(world)[0][1]).toEqual({ q1: { value: "Monday" } });
   });
 
   it("sends once on a double click and shows sent only after confirm", async () => {
     const world = await onDecision();
     const release = world.control.hold("answer");
-    world.session.choose("d-214", "q1", { value: "weekly" });
-    const first = world.session.send("d-214");
-    const second = world.session.send("d-214");
+    world.session.choose(ID.d214, "q1", "weekly");
+    const first = world.session.send(ID.d214);
+    const second = world.session.send(ID.d214);
     await flush();
-    expect(world.state().answers["d-214"].send?.status).toBe("sending");
+    expect(world.state().answers[ID.d214].send?.status).toBe("sending");
     release();
     await Promise.all([first, second]);
     expect(world.control.callsOf("answer")).toHaveLength(1);
-    expect(world.state().answers["d-214"].send).toMatchObject({ status: "sent", text: "Each Monday" });
-    expect(world.state().decisions.items?.map((d) => d.id)).toEqual(["d-198", "d-176"]);
+    expect(world.state().answers[ID.d214].send).toMatchObject({ status: "sent", text: "Each Monday" });
+    expect(world.state().decisions.items?.map((d) => d.id)).toEqual([ID.d176, ID.d198]);
   });
 
   it("loads the new version and clears the choice when the question changed", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { value: "weekly" });
-    world.control.decision("d-214").decision.revision = 2;
-    await world.session.send("d-214");
-    const entry = world.state().answers["d-214"];
+    world.session.choose(ID.d214, "q1", "weekly");
+    world.control.decision(ID.d214).revision = 2;
+    await world.session.send(ID.d214);
+    const entry = world.state().answers[ID.d214];
     expect(entry).toMatchObject({ send: null, picks: {}, texts: {}, notice: { kind: "changed" } });
-    expect(entry.detail?.decision.revision).toBe(2);
+    expect(entry.detail?.decision.revisionId).toMatch(/-2$/);
   });
 
   it("clears the choice when a refresh finds a new version", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { value: "weekly" });
-    world.control.decision("d-214").decision.revision = 2;
-    await world.session.loadDecision("d-214");
-    expect(world.state().answers["d-214"]).toMatchObject({ picks: {}, notice: { kind: "changed" } });
+    world.session.choose(ID.d214, "q1", "weekly");
+    world.control.decision(ID.d214).revision = 2;
+    await world.session.loadDecision(ID.d214);
+    expect(world.state().answers[ID.d214]).toMatchObject({ picks: {}, notice: { kind: "changed" } });
   });
 
   it("shows who answered first", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { value: "weekly" });
+    world.session.choose(ID.d214, "q1", "weekly");
     world.control.fail("answer", "answered");
-    await world.session.send("d-214");
-    expect(world.state().answers["d-214"].notice).toMatchObject({
+    await world.session.send(ID.d214);
+    expect(world.state().answers[ID.d214].notice).toMatchObject({
       kind: "answered", by: "Kim Sand", answerText: "Each day", afterSend: true,
     });
-    await world.session.send("d-214");
+    await world.session.send(ID.d214);
     expect(world.control.callsOf("answer")).toHaveLength(1);
   });
 
   it("repeats an unknown answer with the same key", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { value: "weekly" });
+    world.session.choose(ID.d214, "q1", "weekly");
     world.control.fail("answer", "unknown", { applied: true });
-    await world.session.send("d-214");
-    expect(world.state().answers["d-214"].send?.status).toBe("unknown");
-    world.session.choose("d-214", "q1", { value: "daily" });
-    await world.session.openDecision("d-214");
-    await world.session.send("d-214");
+    await world.session.send(ID.d214);
+    expect(world.state().answers[ID.d214].send?.status).toBe("unknown");
+    world.session.choose(ID.d214, "q1", "daily");
+    await world.session.openDecision(ID.d214);
+    await world.session.send(ID.d214);
     world.control.fail("answer", "offline");
-    await world.session.checkAnswer("d-214");
-    expect(world.state().answers["d-214"].send?.status).toBe("unknown");
+    await world.session.checkAnswer(ID.d214);
+    expect(world.state().answers[ID.d214].send?.status).toBe("unknown");
     await world.session.reload();
-    await world.session.checkAnswer("d-214");
-    const sent = ["d-214", 1, [{ questionId: "q1", value: "weekly" }], "key-1"];
-    expect(world.control.callsOf("answer")).toEqual([sent, sent, sent]);
-    expect(world.state().answers["d-214"].send?.status).toBe("sent");
+    await world.session.checkAnswer(ID.d214);
+    const sent = [ID.d214, { q1: { value: "weekly" } }, KEY(1)];
+    expect(answersSent(world)).toEqual([sent, sent, sent]);
+    expect(world.state().answers[ID.d214].send?.status).toBe("sent");
   });
 
   it("does not send an unknown answer again once answer_asks is gone", async () => {
     const world = await onDecision();
     world.control.fail("answer", "unknown");
-    world.session.choose("d-214", "q1", { value: "weekly" });
-    await world.session.send("d-214");
+    world.session.choose(ID.d214, "q1", "weekly");
+    await world.session.send(ID.d214);
     world.control.actions = ["read", "edit_tasks"];
     await world.session.check();
-    await world.session.checkAnswer("d-214");
+    await world.session.checkAnswer(ID.d214);
     expect(world.control.callsOf("answer")).toHaveLength(1);
-    expect(world.state().answers["d-214"].send?.status).toBe("unknown");
+    expect(world.state().answers[ID.d214].send?.status).toBe("unknown");
   });
 
   it("keeps the choice when Atoll did not take the answer", async () => {
     const world = await onDecision();
-    world.session.choose("d-214", "q1", { value: "weekly" });
+    world.session.choose(ID.d214, "q1", "weekly");
     world.control.fail("answer", "offline");
-    await world.session.send("d-214");
+    await world.session.send(ID.d214);
     expect(world.state().phase).toBe("offline");
-    expect(world.state().answers["d-214"]).toMatchObject({ send: null, picks: { q1: { value: "weekly" } }, notice: { kind: "not_sent" } });
+    expect(world.state().answers[ID.d214]).toMatchObject({ send: null, picks: { q1: "weekly" }, notice: { kind: "not_sent" } });
   });
 
-  it.each(["d-198", "d-176"])("never sends an answer for %s", async (id) => {
+  it.each([ID.d198, ID.d176])("never sends an answer for %s", async (id) => {
     const world = await connected();
     await world.session.openDecision(id);
     await world.session.send(id);
@@ -728,9 +744,9 @@ describe("decisions", () => {
     const world = setup();
     world.control.actions = ["read", "edit_tasks"];
     await world.session.check();
-    await world.session.openDecision("d-214");
-    world.session.choose("d-214", "q1", { value: "weekly" });
-    await world.session.send("d-214");
+    await world.session.openDecision(ID.d214);
+    world.session.choose(ID.d214, "q1", "weekly");
+    await world.session.send(ID.d214);
     expect(world.control.callsOf("answer")).toEqual([]);
   });
 });

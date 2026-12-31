@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SCENARIOS } from "./fake";
+import { SCENARIOS } from "./scenarios";
 
 const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
@@ -73,6 +73,29 @@ describe("preview page", () => {
       ["Question changed (once) · Decision", "This is the new version."],
       ["Already answered · Decision", "answered this question"],
       ["Disconnect fails · Settings", "Buzz could not delete your code."],
+      ["Buzz access off in Atoll · Atoll page", "Buzz is not available yet."],
+      ["Buzz access off in Atoll · Settings", "Buzz is not available yet."],
+      ["Buzz access off in Atoll · Task panel", "Buzz is not available yet."],
+      ["Buzz too old · Older Buzz", "Atoll needs Buzz 1.0.21 or newer, on a computer."],
+      ["Too many requests · Atoll page", "Atoll gets too many requests from you. This list is from 10:42. Try again in 20 seconds."],
+      ["Too many requests · Assigned to me", "Try again in 20 seconds."],
+      ["Code cannot read tasks · Atoll page", "This access code does not let Buzz read your decisions and tasks."],
+      ["Read only · Task panel", "Your access code cannot change tasks."],
+      ["Read only · Decision", "Your access code cannot answer questions."],
+      ["Code loses the right to change · Task panel", "Your access code cannot change tasks."],
+      ["Someone changed the same field · Task panel", "The status is now Review.Try Done again"],
+      ["Open subtasks · Task panel", "This task has open subtasks. Finish them in Atoll first."],
+      ["Another rule of Atoll · Task panel", "Atoll does not allow this change."],
+      ["Value not allowed · Task panel", "Atoll does not allow this change."],
+      ["Too many changes · Task panel", "Too many changes in a short time. Try again in 20 seconds."],
+      ["Question closed · Decision", "Back to My decisions"],
+      ["Answer not accepted · Decision", "Make it shorter, and remove passwords or keys."],
+      ["Too many answers · Decision", "Too many changes in a short time. Try again in 20 seconds. Your answer is still here."],
+      ["More in Atoll, with help · Decision", "This question has more text or a preview in Atoll."],
+      ["More in Atoll, with help · Decision", "Anything else? (optional)For example, a day when no email may go out."],
+      ["Long texts, many people · Task panel", "Robin Vale, Kim Sand and 58 more. Change in Atoll"],
+      ["Long texts, many people · Task panel", "This text is longer in Atoll."],
+      ["Board with many tasks · Board", "of 812 tasks."],
     ];
     await act(async () => {
       await waitFor(() => {

@@ -3,32 +3,65 @@ import type { AtollClient, Connection, EntryResult } from "./client";
 import { completeDate } from "./format";
 import {
   ClientError,
-  type Answer,
+  type AnswerRequest,
+  type Answers,
+  type BoardProject,
   type ClientErrorKind,
   type Decision,
   type DecisionDetail,
+  type Expected,
   type Me,
+  type Page,
+  type Project,
+  type Status,
   type Task,
   type TaskChange,
   type TaskDetail,
+  type TaskRequest,
 } from "./types";
 
-export type Phase = "checking" | "not_connected" | "connected" | "access_removed" | "offline";
+/** A repeat key works for 24 hours. Older than this, a request is never sent again. */
+const KEY_LIFE = 23 * 3_600_000;
+const CHIP_LIFE = 60_000;
+const CHIP_LIMIT = 500;
+/** While connected and on screen, whose code Buzz has is asked this often. */
+const CHECK_EVERY = 60_000;
+/** Not by the timer when /me answered this short a time ago. */
+const CHECK_FRESH = 30_000;
+const LOOKUPS_AT_ONCE = 4;
 
-export type ListState<T> = { items: T[] | null; loadedAt: number | null; loading: boolean; failed: boolean };
+export type Phase =
+  | "checking" | "not_connected" | "connected" | "access_removed" | "offline"
+  /** /me answers 404: Buzz access is switched off in Atoll. */
+  | "unavailable"
+  /** The code has no read action. */
+  | "no_read";
+
+export type ListState<T> = { items: T[] | null; total: number; loadedAt: number | null; loading: boolean; failed: boolean };
 
 export type Field = "status" | "assignee" | "priority" | "due";
 
+type Value = string | number | null | string[];
+
 export type Save = {
-  status: "saving" | "saved" | "unknown" | "failed" | "forbidden";
-  change: TaskChange;
-  key: string;
-  /** Assignees when the change was made, to redo only the person's own add or remove. */
-  before: string[];
+  /**
+   * unknown: it may or may not be saved. overtaken: unknown, and the field now has another value,
+   * so the request is not sent again. limited: not sent; the same request can go after `retryAt`.
+   * Every other status but saving and saved means: not saved.
+   */
+  status:
+    | "saving" | "saved" | "unknown" | "overtaken" | "limited" | "failed" | "forbidden" | "no_action"
+    | "rejected" | "sub_issues" | "refused" | "needs_atoll" | "invalid";
+  /** Kept as it is, so that a repeat is the same request. */
+  request: TaskRequest;
+  /** The value of the field when the change was made. */
+  before: Value;
+  at: number;
   /** After a failure: the task was read again from Atoll. */
   checked: boolean;
   /** Failed, but the task already has the wanted value: nothing to try again. */
   same?: boolean;
+  retryAt?: number;
 };
 
 export type TaskState = {
@@ -40,41 +73,74 @@ export type TaskState = {
   saves: Partial<Record<Field, Save>>;
 };
 
-export type Choice = { value: string } | { other: true };
-
 export type Sending = {
-  status: "sending" | "unknown" | "sent";
+  status: "sending" | "unknown" | "sent" | "limited";
   /** A repeat of an answer whose outcome is not known. */
   again: boolean;
-  answers: Answer[];
-  revision: number;
-  key: string;
+  request: AnswerRequest;
   text: string;
+  at: number;
+  retryAt?: number;
 };
 
 export type Notice =
-  | { kind: "changed" | "not_sent" | "forbidden" | "not_found" }
+  | { kind: "changed" | "not_sent" | "forbidden" | "not_found" | "needs_atoll" | "rejected" | "invalid" | "no_action" }
+  | { kind: "closed"; afterSend: boolean }
   | { kind: "answered"; by: string; at: string; answerText: string; afterSend: boolean };
 
 export type DecisionState = {
   detail: DecisionDetail | null;
   loading: boolean;
   error: ClientErrorKind | null;
-  picks: Record<string, Choice>;
+  /** The chosen option value of each question. */
+  picks: Record<string, string>;
   texts: Record<string, string>;
   send: Sending | null;
   notice: Notice | null;
 };
+
+/**
+ * One task of a chip or a link card. `task` is null when Atoll has none. `retryAt`: the lookup
+ * was held back and can go again then.
+ */
+export type Chip = { at: number; loading: boolean; task: Task | null | undefined; retryAt?: number };
+
+export type BoardState = {
+  projectId: string | null;
+  /** Show Done. */
+  closed: boolean;
+  filter: string;
+  /** What is typed in "Search all Atoll tasks". */
+  query: string;
+  project: BoardProject | null;
+  statuses: Status[];
+  items: Task[] | null;
+  total: number;
+  loading: boolean;
+  failed: boolean;
+};
+
+export type SearchState = { query: string; items: Task[] | null; failed: boolean };
 
 export type SessionState = {
   phase: Phase;
   /** Changes each time all data is dropped. */
   epoch: number;
   me: Me | null;
+  /** Atoll asked to wait: no Try again before this. */
+  retryAt: number | null;
   decisions: ListState<Decision>;
   assigned: ListState<Task>;
-  tasks: Record<number, TaskState>;
+  projects: ListState<Project>;
+  /** By task id; by "project-slug/number" until a link's task is read. */
+  tasks: Record<string, TaskState>;
+  /** "project-slug/number" of a link to the task id. */
+  aliases: Record<string, string>;
   answers: Record<string, DecisionState>;
+  /** By the reference that was looked up: a key or a number. */
+  chips: Record<string, Chip>;
+  board: BoardState;
+  search: SearchState;
   refreshing: boolean;
   /** A check asks whose code Buzz has now. No write starts meanwhile. */
   verifying: boolean;
@@ -84,16 +150,26 @@ export type SessionState = {
   disconnectFailed: boolean;
 };
 
-const emptyList = <T>(): ListState<T> => ({ items: null, loadedAt: null, loading: false, failed: false });
+const emptyList = <T>(): ListState<T> => ({ items: null, total: 0, loadedAt: null, loading: false, failed: false });
 const emptyTask: TaskState = { detail: null, loading: false, error: null, readOnly: false, saves: {} };
 const emptyDecision: DecisionState = { detail: null, loading: false, error: null, picks: {}, texts: {}, send: null, notice: null };
+const emptyBoard: BoardState = {
+  projectId: null, closed: false, filter: "", query: "", project: null, statuses: [], items: null, total: 0,
+  loading: false, failed: false,
+};
 
 const emptyData = () => ({
   me: null,
+  retryAt: null,
   decisions: emptyList<Decision>(),
   assigned: emptyList<Task>(),
+  projects: emptyList<Project>(),
   tasks: {},
+  aliases: {},
   answers: {},
+  chips: {},
+  board: emptyBoard,
+  search: { query: "", items: null, failed: false },
   refreshing: false,
   verifying: false,
   codeUnreadable: false,
@@ -103,8 +179,17 @@ const emptyData = () => ({
 });
 
 const samePerson = (a: Me, b: Me) => a.member.id === b.member.id && a.organization.id === b.organization.id;
+const expectedOf = (me: Me): Expected => ({ memberId: me.member.id, organizationId: me.organization.id });
+const mayRead = (me: Me) => me.actions.includes("read");
 
 const kindOf = (error: unknown): ClientErrorKind => (error instanceof ClientError ? error.kind : "unknown");
+const retryAtOf = (error: unknown) => (error instanceof ClientError ? error.retryAt : undefined);
+
+/** A link's task reference: "project-slug/number". Any other reference is a task id. */
+const linkOf = (ref: string) => {
+  const m = /^(.+)\/(\d+)$/.exec(ref);
+  return m ? { slug: m[1], number: m[2] } : null;
+};
 
 export function fieldOf(change: TaskChange): Field {
   if (change.status !== undefined) return "status";
@@ -115,17 +200,30 @@ export function fieldOf(change: TaskChange): Field {
 
 function validChange(change: TaskChange): boolean {
   if (Object.values(change).filter((v) => v !== undefined).length !== 1) return false;
+  if (change.assigneeIds !== undefined) {
+    return change.assigneeIds.length <= 50 && new Set(change.assigneeIds).size === change.assigneeIds.length;
+  }
   return change.dueDate === undefined || change.dueDate === null || completeDate(change.dueDate);
+}
+
+function valueOf({ task }: TaskDetail, field: Field): Value {
+  if (field === "status") return task.status;
+  if (field === "priority") return task.priority;
+  if (field === "due") return task.dueDate?.slice(0, 10) ?? null;
+  // With more assignees than were read, the list is not comparable: it equals nothing.
+  return task.assigneeCount > task.assignees.length ? null : task.assignees.map((a) => a.id);
+}
+
+/** Assignees compare as sets. */
+function sameValue(a: Value, b: Value): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return a === b;
+  return a.length === b.length && a.every((id) => b.includes(id));
 }
 
 /** True when the task already has the wanted value. */
 function matches(detail: TaskDetail, change: TaskChange): boolean {
-  const { task } = detail;
-  if (change.status !== undefined) return task.status === change.status;
-  if (change.priority !== undefined) return task.priority === change.priority;
-  if (change.dueDate !== undefined) return (task.dueDate?.slice(0, 10) ?? null) === change.dueDate;
-  const ids = task.assignees.map((a) => a.id);
-  return ids.length === change.assigneeIds.length && change.assigneeIds.every((id) => ids.includes(id));
+  const wanted = change.status ?? change.assigneeIds ?? change.priority ?? change.dueDate ?? null;
+  return sameValue(valueOf(detail, fieldOf(change)), wanted);
 }
 
 /** The task with a change in it. Also used to show the chosen value while it saves. */
@@ -137,7 +235,10 @@ export function withChange(detail: TaskDetail, change: TaskChange): TaskDetail {
     next = { status: change.status, statusLabel: status?.label ?? change.status, statusColor: status?.color ?? null };
   } else if (change.assigneeIds !== undefined) {
     const known = [...task.assignees, ...detail.members];
-    next = { assignees: change.assigneeIds.map((id) => known.find((p) => p.id === id) ?? { id, name: "Someone", type: "human" }) };
+    next = {
+      assignees: change.assigneeIds.map((id) => known.find((p) => p.id === id) ?? { id, name: null, type: "human" }),
+      assigneeCount: change.assigneeIds.length,
+    };
   } else if (change.priority !== undefined) {
     next = { priority: change.priority };
   } else {
@@ -146,49 +247,77 @@ export function withChange(detail: TaskDetail, change: TaskChange): TaskDetail {
   return { ...detail, task: { ...task, ...next } };
 }
 
-/** The answers to send, or null until every question has one. */
-export function answersFor(state: DecisionState): Answer[] | null {
-  const questions = state.detail?.questions ?? [];
-  if (!questions.length) return null;
-  const answers: Answer[] = [];
-  for (const q of questions) {
-    const text = state.texts[q.id]?.trim() ?? "";
-    if (q.type === "text") {
-      if (!text) return null;
-      answers.push({ questionId: q.id, value: text });
-      continue;
-    }
-    if (q.type !== "choice") return null;
-    const pick = state.picks[q.id];
-    if (!pick) return null;
-    if ("other" in pick) {
-      if (!text) return null;
-      answers.push({ questionId: q.id, other: text });
-    } else {
-      if (!q.options.some((o) => o.value === pick.value)) return null;
-      answers.push({ questionId: q.id, value: pick.value });
-    }
-  }
-  return answers;
+/** Whether this ask can be answered in Buzz at all. The code also needs `answer_asks`. */
+export function answerable(detail: DecisionDetail): boolean {
+  return detail.decision.type === "normal" && detail.status === "open" && detail.canAnswer && detail.questions.length > 0
+    && detail.questions.every((q) => q.type === "text" || (q.type !== "unsupported" && q.options.length > 0));
 }
 
-function answerText(detail: DecisionDetail, answers: Answer[]): string {
-  return answers
-    .map((answer) => {
-      const question = detail.questions.find((q) => q.id === answer.questionId)!;
-      const text = "other" in answer
-        ? answer.other
-        : question.type === "choice" ? question.options.find((o) => o.value === answer.value)!.label : answer.value;
-      return detail.questions.length > 1 ? `${question.label}: ${text}` : text;
-    })
-    .join("\n");
+export const textLimit = (question: { maxLength: number | null }) => Math.min(4000, question.maxLength ?? 4000);
+export const COMMENT_LIMIT = 2000;
+
+/** The answers to send, or null until there is one for every required question and at least one. */
+export function answersFor(state: DecisionState): Answers | null {
+  if (!state.detail || !answerable(state.detail)) return null;
+  const answers: Answers = {};
+  for (const q of state.detail.questions) {
+    const text = state.texts[q.id]?.trim() ?? "";
+    const pick = state.picks[q.id];
+    if (q.type === "text" ? !text : !pick) {
+      if (q.required) return null;
+      continue;
+    }
+    if (q.type === "text") {
+      if (text.length > textLimit(q)) return null;
+      answers[q.id] = { value: text };
+    } else if (!q.options.some((o) => o.value === pick)) {
+      return null;
+    } else if (pick === "other") {
+      if (!text || text.length > COMMENT_LIMIT) return null;
+      answers[q.id] = { value: pick, comment: text };
+    } else {
+      answers[q.id] = { value: pick };
+    }
+  }
+  return Object.keys(answers).length ? answers : null;
+}
+
+/** An answer in words: option labels, not option values. */
+function answerText(detail: DecisionDetail, answers: Answers, comment: string | null = null): string {
+  const lines = detail.questions.flatMap((question) => {
+    const answer = answers[question.id];
+    if (!answer) return [];
+    const option = question.type === "text" ? undefined : question.options.find((o) => o.value === answer.value);
+    let text = option?.label ?? answer.value;
+    if (answer.comment) text = answer.value === "other" ? answer.comment : `${text}\n${answer.comment}`;
+    return [detail.questions.length > 1 ? `${question.label}: ${text}` : text];
+  });
+  return [...lines, ...(comment ? [comment] : [])].join("\n");
 }
 
 export const canAnswer = (state: SessionState) => state.me?.actions.includes("answer_asks") ?? false;
 
-export function canEdit(state: SessionState, number: number): boolean {
-  const task = state.tasks[number];
-  return Boolean(state.me?.actions.includes("edit_tasks") && task?.detail?.canEdit && !task.readOnly);
+export const taskOf = (state: SessionState, ref: string): TaskState | undefined => state.tasks[state.aliases[ref] ?? ref];
+
+/** Atoll said that the code cannot make this change. Opening the task again forgets it. */
+export const lacksAction = (entry: TaskState) => Object.values(entry.saves).some((s) => s.status === "no_action");
+
+/** Whether the person can change anything on this task here. */
+export function canEdit(state: SessionState, ref: string): boolean {
+  const entry = taskOf(state, ref);
+  const task = entry?.detail?.task;
+  return Boolean(
+    state.me?.actions.includes("edit_tasks") && task?.canEdit && !task.archived && !entry!.readOnly && !lacksAction(entry!),
+  );
+}
+
+export function canEditField(state: SessionState, ref: string, field: Field): boolean {
+  if (!canEdit(state, ref)) return false;
+  const { task, statuses } = taskOf(state, ref)!.detail!;
+  if (field === "status") return Boolean(task.project && statuses.length);
+  // More assignees than were read: a new list would remove the others.
+  if (field === "assignee") return Boolean(task.project) && task.assigneeCount <= task.assignees.length;
+  return true;
 }
 
 export type Session = ReturnType<typeof createSession>;
@@ -205,6 +334,7 @@ export function createSession(deps: {
 
   let state: SessionState = { phase: "checking", epoch: 0, ...emptyData() };
   const listeners = new Set<() => void>();
+  let stopped = false;
 
   // A reply belongs to the generation it started in. A new one begins on every
   // disconnect, lost access and new connection, so no reply crosses over.
@@ -222,47 +352,58 @@ export function createSession(deps: {
   };
 
   function set(patch: Partial<SessionState>) {
+    if (stopped) return;
     state = { ...state, ...patch };
     for (const listener of [...listeners]) listener();
   }
-  const setTask = (number: number, patch: Partial<TaskState>) =>
-    set({ tasks: { ...state.tasks, [number]: { ...(state.tasks[number] ?? emptyTask), ...patch } } });
-  const setSave = (number: number, field: Field, save: Save) =>
-    setTask(number, { saves: { ...state.tasks[number]?.saves, [field]: save } });
+  const setTask = (ref: string, patch: Partial<TaskState>) => {
+    const key = state.aliases[ref] ?? ref;
+    set({ tasks: { ...state.tasks, [key]: { ...(state.tasks[key] ?? emptyTask), ...patch } } });
+  };
+  const saveOf = (ref: string, field: Field) => taskOf(state, ref)?.saves[field];
+  const setSave = (ref: string, field: Field, save: Save | undefined) => {
+    const saves = { ...taskOf(state, ref)?.saves, [field]: save };
+    if (!save) delete saves[field];
+    setTask(ref, { saves });
+  };
   const setDecision = (id: string, patch: Partial<DecisionState>) =>
     set({ answers: { ...state.answers, [id]: { ...(state.answers[id] ?? emptyDecision), ...patch } } });
+  const setBoard = (patch: Partial<BoardState>) => set({ board: { ...state.board, ...patch } });
 
   function dropAll(phase: Phase) {
     generation++;
     set({ ...emptyData(), phase, epoch: generation });
   }
 
-  function goOffline() {
-    if (state.phase === "connected") set({ phase: "offline" });
+  /** `retryAt` in the state is only there while, or since, Atoll asked to wait. */
+  function goOffline(retryAt?: number) {
+    if (state.phase !== "connected" && state.phase !== "offline") return;
+    const until = Math.max(state.retryAt ?? 0, retryAt ?? 0);
+    set({ phase: "offline", retryAt: retryAt || until > now() ? until : null });
   }
 
-  /** Common handling of a failed call of the current generation. */
-  function failed(error: unknown): ClientErrorKind {
+  /**
+   * Common handling of a failed read of the current generation. No answer at all counts as
+   * offline. A background read never changes the phase for that.
+   */
+  function readFailed(error: unknown, background = false): ClientErrorKind {
     const kind = kindOf(error);
     if (kind === "access") dropAll("access_removed");
-    else if (kind === "offline") goOffline();
-    return kind;
-  }
-
-  /** A failed read. No answer at all counts as offline. */
-  function readFailed(error: unknown): ClientErrorKind {
-    const kind = failed(error);
-    if (kind !== "unknown") return kind;
-    goOffline();
-    return "offline";
+    else if (kind === "no_action") dropAll("no_read");
+    else if (!background) {
+      if (kind === "limited") goOffline(retryAtOf(error));
+      else if (kind === "offline" || kind === "unknown") goOffline();
+    }
+    return kind === "unknown" || kind === "limited" ? "offline" : kind;
   }
 
   // -------------------------------------------------------------------------
   // Connection
 
   async function connect(): Promise<void> {
-    const removed = state.phase === "access_removed";
-    dropAll(removed ? "access_removed" : "checking");
+    if (stopped) return;
+    const kept = state.phase === "access_removed" || state.phase === "no_read" || state.phase === "unavailable";
+    dropAll(kept ? state.phase : "checking");
     const gen = generation;
     connecting = gen;
     let me: Me;
@@ -272,40 +413,87 @@ export function createSession(deps: {
       if (gen !== generation) return;
       connecting = -1;
       const kind = kindOf(error);
-      set({ phase: kind === "access" || kind === "forbidden" ? "access_removed" : "offline" });
+      set({
+        phase: kind === "access" ? "access_removed" : kind === "no_action" ? "no_read" : kind === "not_found" ? "unavailable" : "offline",
+        retryAt: retryAtOf(error) ?? null,
+      });
       return;
     }
     if (gen !== generation) return;
     connecting = -1;
+    answeredAt = now();
+    if (!mayRead(me)) return set({ phase: "no_read" });
     set({ me, phase: "connected" });
-    await Promise.all([loadDecisions(), loadAssigned()]);
+    await Promise.all([loadDecisions(), loadAssigned(), loadProjects()]);
   }
 
-  /** The code can be replaced in Buzz's settings at any time: ask whose it is now. */
-  async function verify(had: Me): Promise<void> {
+  /** When /me last answered, and until when it was last held back. */
+  let answeredAt = 0;
+  let heldUntil = 0;
+
+  /**
+   * Whose code Buzz has now: it can be replaced in Buzz's settings at any time. `quiet`: a
+   * failure does not turn the page to offline.
+   */
+  async function askWho(had: Me, background: boolean, quiet = background): Promise<"same" | "other" | "failed"> {
     const gen = generation;
     let me: Me;
     try {
-      me = await client.me();
+      me = await client.me({ background });
     } catch (error) {
-      if (gen !== generation) return;
-      const kind = readFailed(error);
-      if (kind === "forbidden") dropAll("access_removed");
-      else if (kind !== "access") goOffline();
-      return;
+      if (gen !== generation) return "failed";
+      if (kindOf(error) === "limited") heldUntil = retryAtOf(error) ?? 0;
+      if (kindOf(error) === "not_found") dropAll("unavailable");
+      else readFailed(error, quiet);
+      return "failed";
     }
-    if (gen !== generation) return;
+    if (gen !== generation) return "failed";
+    answeredAt = now();
     // Another person's code: nothing of the earlier one may stay.
-    if (!samePerson(me, had)) return connect();
+    if (!samePerson(me, had)) return "other";
+    if (!mayRead(me)) {
+      dropAll("no_read");
+      return "failed";
+    }
     set({ me });
+    return "same";
   }
 
-  /** Ask Buzz whether there is a code. Views call this when they open. */
-  function check(): Promise<void> {
+  let asking: Promise<boolean> = Promise.resolve(true);
+  let next: Promise<boolean> | null = null;
+  let nextForPerson = false;
+  /**
+   * A read carries no expected person. Before its result is shown, /me says whether the code is
+   * still this person's. One /me serves all reads that arrive before it is sent.
+   */
+  function confirm(background = false): Promise<boolean> {
+    nextForPerson ||= !background;
+    if (!next) {
+      next = asking.then(async () => {
+        const quiet = !nextForPerson;
+        nextForPerson = false;
+        next = null;
+        if (!state.me) return false;
+        const who = await askWho(state.me, quiet);
+        if (who === "other") void connect();
+        return who === "same";
+      });
+      asking = next.catch(() => false);
+    }
+    return next;
+  }
+
+  /**
+   * Ask Buzz whether there is a code, and whose. Views call this when they open. `quiet` is for
+   * the checks that no person asked for: the controls stay as they are, and a failure changes
+   * nothing. A write waits for either kind.
+   */
+  function check(quiet = false): Promise<void> {
+    if (stopped) return Promise.resolve();
     checking ??= (async () => {
       const gen = generation;
       // Set before the first wait, so no write slips in.
-      if (state.me) set({ verifying: true });
+      if (state.me && !quiet) set({ verifying: true });
       let status: "saved" | "missing" | "unreadable" | null = null;
       try { status = await connection.status(); } catch { /* not known */ }
       if (gen !== generation) return;
@@ -319,7 +507,10 @@ export function createSession(deps: {
         if (state.codeUnreadable !== unreadable) set({ codeUnreadable: unreadable });
         return;
       }
-      if (state.me) return verify(state.me);
+      if (state.me) {
+        if ((await askWho(state.me, false, quiet)) === "other") await connect();
+        return;
+      }
       if (state.phase === "offline" || connecting === generation) return;
       await connect();
     })().finally(() => {
@@ -327,6 +518,38 @@ export function createSession(deps: {
       if (state.verifying) set({ verifying: false });
     });
     return checking;
+  }
+
+  let unwatch = () => {};
+  /**
+   * While connected: check again when the person comes back to Buzz, and each minute while it
+   * is on screen, so that a replaced code does not leave the earlier person's data there.
+   * Returns the way to stop.
+   */
+  function watch(): () => void {
+    unwatch();
+    if (stopped || typeof document === "undefined" || typeof window === "undefined") return () => {};
+    const look = () => {
+      if (state.me && document.visibilityState === "visible") void check(true);
+    };
+    const timer = setInterval(() => {
+      if (now() - answeredAt >= CHECK_FRESH) look();
+    }, CHECK_EVERY);
+    window.addEventListener("focus", look);
+    document.addEventListener("visibilitychange", look);
+    unwatch = () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", look);
+      document.removeEventListener("visibilitychange", look);
+    };
+    return unwatch;
+  }
+
+  /** /me before a request that was kept goes out again. False when all data was dropped. */
+  async function stillHere(): Promise<boolean> {
+    const gen = generation;
+    await check();
+    return gen === generation;
   }
 
   async function entryResult(result: EntryResult): Promise<void> {
@@ -343,29 +566,28 @@ export function createSession(deps: {
 
   /** Refresh and Try again. */
   async function reload(): Promise<void> {
-    if (state.refreshing) return;
+    if (state.refreshing || (state.retryAt && now() < state.retryAt)) return;
     if (!state.me) {
-      if (state.phase === "offline") await connect();
+      if (state.phase === "offline" || state.phase === "unavailable") await connect();
       return;
     }
     const gen = generation;
     set({ refreshing: true });
-    let me: Me;
-    try {
-      me = await client.me();
-    } catch (error) {
-      if (gen !== generation) return;
-      if (readFailed(error) === "forbidden") dropAll("access_removed");
+    const who = await askWho(state.me, false);
+    if (who === "other") return connect();
+    if (who === "failed") {
       if (gen === generation) set({ refreshing: false });
       return;
     }
+    const answered = await Promise.all([
+      loadDecisions(),
+      loadAssigned(),
+      loadProjects(),
+      loadBoard(),
+      state.search.query ? search(state.search.query) : true,
+    ]);
     if (gen !== generation) return;
-    // Another person's code: nothing of the earlier one may stay.
-    if (!samePerson(me, state.me)) return connect();
-    set({ me });
-    const answered = await Promise.all([loadDecisions(), loadAssigned()]);
-    if (gen !== generation) return;
-    set({ refreshing: false, ...(answered.every(Boolean) ? { phase: "connected" as const } : { phase: "offline" as const }) });
+    set({ refreshing: false, ...(answered.every(Boolean) ? { phase: "connected", retryAt: null } : { phase: "offline" }) });
   }
 
   async function disconnect(): Promise<void> {
@@ -381,145 +603,358 @@ export function createSession(deps: {
   }
 
   // -------------------------------------------------------------------------
-  // Lists. Both return false when Atoll did not answer.
+  // Lists. Each returns false when Atoll did not answer.
 
-  async function loadDecisions(): Promise<boolean> {
-    const current = startRead("decisions");
-    set({ decisions: { ...state.decisions, loading: true } });
+  async function loadList<K extends "decisions" | "assigned" | "projects">(
+    name: K,
+    read: () => Promise<Page<NonNullable<SessionState[K]["items"]>[number]>>,
+  ): Promise<boolean> {
+    if (!state.me) return true;
+    const current = startRead(name);
+    const put = (patch: Partial<ListState<unknown>>) => set({ [name]: { ...state[name], ...patch } });
+    put({ loading: true });
     try {
-      const items = await client.decisions();
+      const page = await read();
       if (!current()) return true;
-      set({ decisions: { items, loadedAt: now(), loading: false, failed: false } });
+      const same = await confirm();
+      if (!current()) return true;
+      if (!same) {
+        put({ loading: false });
+        return false;
+      }
+      put({ items: page.items, total: page.total, loadedAt: now(), loading: false, failed: false });
       return true;
     } catch (error) {
       if (!current()) return true;
       const kind = readFailed(error);
-      if (kind === "access") return false;
-      set({ decisions: kind === "offline" ? { ...state.decisions, loading: false } : { ...emptyList<Decision>(), failed: true } });
+      if (!current()) return false;
+      if (kind === "not_found") {
+        await confirm();
+        if (!current()) return true;
+      }
+      put(kind === "offline" ? { loading: false } : { ...emptyList<unknown>(), failed: true });
       return kind !== "offline";
     }
   }
 
-  async function loadAssigned(): Promise<boolean> {
-    const current = startRead("assigned");
-    set({ assigned: { ...state.assigned, loading: true } });
+  const loadDecisions = () => loadList("decisions", () => client.decisions());
+  const loadAssigned = () => loadList("assigned", () => client.assigned());
+  const loadProjects = () => loadList("projects", () => client.projects());
+
+  // -------------------------------------------------------------------------
+  // Board and search
+
+  async function loadBoard(background = false): Promise<boolean> {
+    const { projectId, closed } = state.board;
+    if (!state.me || !projectId) return true;
+    const current = startRead("board");
+    setBoard({ loading: true });
     try {
-      const items = await client.assigned();
+      const [statuses, page] = await Promise.all([
+        client.statuses(projectId, { background }),
+        client.board(projectId, closed, { background }),
+      ]);
       if (!current()) return true;
-      set({ assigned: { items, loadedAt: now(), loading: false, failed: false } });
+      const same = await confirm(background);
+      if (!current()) return true;
+      if (!same) {
+        setBoard({ loading: false });
+        return false;
+      }
+      setBoard({ statuses, project: page.project, items: page.items, total: page.total, loading: false, failed: false });
       return true;
     } catch (error) {
       if (!current()) return true;
+      const kind = readFailed(error, background);
+      if (!current()) return false;
+      if (kind === "not_found" && !background) {
+        await confirm();
+        if (!current()) return true;
+      }
+      setBoard(kind === "offline"
+        ? { loading: false }
+        : { project: null, statuses: [], items: null, total: 0, loading: false, failed: true });
+      return kind !== "offline";
+    }
+  }
+
+  /** Which project and whether with Done. The board view then loads it. */
+  function pickBoard(projectId: string, closed: boolean): void {
+    if (!state.me || (state.board.projectId === projectId && state.board.closed === closed)) return;
+    startRead("board"); // A reply for the earlier choice is stale.
+    setBoard({ projectId, closed, project: null, statuses: [], items: null, total: 0, loading: false, failed: false });
+  }
+
+  async function showBoard(projectId: string, closed: boolean): Promise<void> {
+    pickBoard(projectId, closed);
+    await loadBoard();
+  }
+
+  const setFilter = (filter: string) => setBoard({ filter });
+  const setQuery = (query: string) => setBoard({ query });
+
+  async function search(query: string): Promise<boolean> {
+    const current = startRead("search");
+    if (!state.me || !query) {
+      set({ search: { query: "", items: null, failed: false } });
+      return true;
+    }
+    set({ search: { query, items: state.search.query === query ? state.search.items : null, failed: false } });
+    try {
+      const page = await client.search(query);
+      if (!current()) return true;
+      const same = await confirm();
+      if (!current()) return true;
+      if (same) set({ search: { query, items: page.items, failed: false } });
+      else set({ search: { ...state.search, failed: !state.search.items } });
+      return same;
+    } catch (error) {
+      if (!current()) return true;
       const kind = readFailed(error);
-      if (kind === "access") return false;
-      set({ assigned: kind === "offline" ? { ...state.assigned, loading: false } : { ...emptyList<Task>(), failed: true } });
+      if (!current()) return false;
+      if (kind === "not_found") {
+        await confirm();
+        if (!current()) return true;
+      }
+      set({ search: kind === "offline" && state.search.items ? state.search : { query, items: null, failed: true } });
       return kind !== "offline";
     }
   }
 
   // -------------------------------------------------------------------------
+  // Chips and link cards: background lookups, a few at a time
+
+  let looking = 0;
+  const waiting: (() => void)[] = [];
+  async function inTurn(run: () => Promise<void>) {
+    if (looking < LOOKUPS_AT_ONCE) looking++;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      await run();
+    } finally {
+      const turn = waiting.shift();
+      if (turn) turn();
+      else looking--;
+    }
+  }
+
+  function setChip(ref: string, chip: Chip) {
+    const chips = { ...state.chips, [ref]: chip };
+    const refs = Object.keys(chips);
+    if (refs.length > CHIP_LIMIT) delete chips[refs[0]];
+    set({ chips });
+  }
+
+  /** `again`: the one automatic try after a held back lookup. If that is held back too, it stays. */
+  function lookup(ref: string, again = false): void {
+    if (!state.me) return;
+    const have = state.chips[ref];
+    // A lookup that was held back can go again from its time, before the cache runs out.
+    const due = Boolean(have?.retryAt && now() >= have.retryAt);
+    if (again ? !due || have!.loading : have && (have.loading || (!due && now() - have.at < CHIP_LIFE))) return;
+    const gen = generation;
+    setChip(ref, { at: now(), loading: true, task: have?.task });
+    void inTurn(async () => {
+      if (gen !== generation) return;
+      let task: Task | null | undefined = have?.task;
+      let retryAt: number | undefined;
+      try {
+        const found = await client.lookup(ref);
+        if (gen !== generation) return;
+        if (await confirm(true)) task = found;
+        else if (heldUntil > now()) retryAt = heldUntil;
+      } catch (error) {
+        if (gen !== generation) return;
+        if (kindOf(error) === "limited") retryAt = retryAtOf(error);
+        if (readFailed(error, true) === "not_found") task = null;
+      }
+      if (gen === generation) setChip(ref, { at: now(), loading: false, task, ...(retryAt && !again ? { retryAt } : {}) });
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Tasks
 
-  async function loadTask(number: number): Promise<TaskDetail | null> {
+  async function loadTask(ref: string): Promise<TaskDetail | null> {
     if (!state.me) return null;
-    const current = startRead(`task:${number}`);
-    setTask(number, { loading: true, error: null });
+    const link = linkOf(ref);
+    const key = state.aliases[ref] ?? ref;
+    const current = startRead(`task:${key}`);
+    setTask(key, { loading: true, error: null });
     try {
-      const detail = await client.task(number);
+      const detail = await client.task(link && key === ref ? link.number : key);
       if (!current()) return null;
-      setTask(number, { detail, loading: false });
+      // Numbers repeat between workspaces and projects: the link must name this very task.
+      if (link && (String(detail.task.number) !== link.number || detail.task.project?.slug !== link.slug)) {
+        throw new ClientError("not_found");
+      }
+      const same = await confirm();
+      if (!current()) return null;
+      if (!same) {
+        setTask(key, { loading: false, error: "offline" });
+        return null;
+      }
+      const { id } = detail.task;
+      if (id !== key) {
+        const tasks = { ...state.tasks, [id]: state.tasks[id] ?? emptyTask };
+        delete tasks[key];
+        set({ tasks, aliases: { ...state.aliases, [ref]: id } });
+      }
+      setTask(id, { detail, loading: false, error: null });
       return detail;
     } catch (error) {
       if (!current()) return null;
       const kind = readFailed(error);
-      if (kind === "access") return null;
+      if (!current()) return null;
+      if (kind === "not_found") {
+        await confirm();
+        if (!current()) return null;
+      }
       const gone = kind === "forbidden" || kind === "not_found";
-      setTask(number, { loading: false, error: kind, ...(gone ? { detail: null } : {}) });
+      setTask(key, { loading: false, error: kind, ...(gone ? { detail: null } : {}) });
       return null;
     }
   }
 
   /** Open or refresh a task. Old results go; what is not settled stays. */
-  async function openTask(number: number): Promise<void> {
+  async function openTask(ref: string): Promise<void> {
     const gen = generation;
     if (checking) await checking;
     if (gen !== generation) return;
-    const saves = Object.fromEntries(
-      Object.entries(state.tasks[number]?.saves ?? {}).filter(([, s]) => s.status === "saving" || s.status === "unknown"),
-    );
-    if (state.tasks[number]) setTask(number, { saves });
-    await loadTask(number);
+    const entry = taskOf(state, ref);
+    if (entry) {
+      const saves = Object.fromEntries(
+        Object.entries(entry.saves).filter(([, s]) => s.status === "saving" || s.status === "unknown" || s.status === "limited"),
+      );
+      setTask(ref, { saves });
+    }
+    await loadTask(ref);
   }
 
-  async function write(number: number, field: Field, save: Save, again: boolean): Promise<void> {
+  async function write(ref: string, field: Field, save: Save, again: boolean): Promise<void> {
     const gen = generation;
-    setSave(number, field, { ...save, status: "saving", checked: false });
+    const { request } = save;
+    setSave(ref, field, { ...save, status: "saving", checked: false, retryAt: undefined });
+    // A check of whose code this is may run: the write goes after it, if the person is the same.
+    if (checking) {
+      await checking;
+      if (gen !== generation) return;
+    }
+    let repeated: boolean;
+    let version: string;
     try {
-      await client.updateTask(number, save.change, save.key);
+      ({ repeated, version } = await client.updateTask(request));
     } catch (error) {
       if (gen !== generation) return;
-      const kind = failed(error);
-      if (kind === "access") return;
-      // A repeat that gets no real answer says nothing about the first try.
-      if (kind === "unknown" || (again && kind === "offline")) return setSave(number, field, { ...save, status: "unknown" });
-      if (kind === "forbidden") {
-        setTask(number, { readOnly: true });
-        setSave(number, field, { ...save, status: "forbidden" });
-      } else {
-        setSave(number, field, { ...save, status: "failed", checked: false });
+      const kind = kindOf(error);
+      if (kind === "access") return dropAll("access_removed");
+      // Never send it as the new person.
+      if (kind === "wrong_owner") return connect();
+      if (kind === "limited") {
+        return setSave(ref, field, { ...save, status: again ? "unknown" : "limited", retryAt: retryAtOf(error) });
       }
-      if (kind === "offline") return;
-      const detail = await loadTask(number);
-      const after = state.tasks[number]?.saves[field];
-      if (gen !== generation || !detail || after?.key !== save.key || after.status === "saving") return;
+      if (kind === "offline") goOffline();
+      if (kind === "forbidden") setTask(ref, { readOnly: true });
+      // A repeat that is refused or not taken says nothing about the first try.
+      const unsettled = kind === "unknown"
+        || (again && (kind === "offline" || kind === "forbidden" || kind === "no_action" || kind === "not_found"));
+      const status: Save["status"] = unsettled ? "unknown"
+        : kind === "offline" || kind === "changed" || kind === "not_found" ? "failed"
+        : kind === "forbidden" || kind === "no_action" || kind === "rejected" || kind === "sub_issues"
+          || kind === "refused" || kind === "needs_atoll" ? kind
+        : "invalid";
+      setSave(ref, field, { ...save, status, checked: false });
+      if (kind === "no_action" || kind === "not_found") {
+        await confirm();
+        if (gen !== generation) return;
+      }
+      if (kind === "offline" || kind === "unknown") return;
+      const detail = await loadTask(ref);
+      const after = saveOf(ref, field);
+      if (gen !== generation || !detail || after?.request.key !== request.key || after.status === "saving") return;
       // Atoll refused this write: a matching value does not make it saved.
-      setSave(number, field, { ...after, checked: true, same: matches(detail, save.change) });
+      setSave(ref, field, { ...after, checked: true, same: matches(detail, request.change) });
       return;
     }
     if (gen !== generation) return;
-    const detail = state.tasks[number]?.detail;
-    if (detail) setTask(number, { detail: withChange(detail, save.change) });
-    setSave(number, field, { ...save, status: "saved" });
-    await Promise.all([loadTask(number), loadAssigned()]);
+    const detail = taskOf(state, ref)?.detail;
+    // After "repeated" the task may have moved on: only the read below says what it is now.
+    if (detail && !repeated) {
+      const next = withChange(detail, request.change);
+      setTask(ref, { detail: { ...next, task: { ...next.task, version } } });
+    }
+    setSave(ref, field, { ...save, status: "saved" });
+    const chips = Object.entries(state.chips).filter(([, chip]) => chip.task?.id !== request.taskId);
+    set({ chips: Object.fromEntries(chips) });
+    await Promise.all([loadTask(ref), loadAssigned(), state.board.items ? loadBoard() : true]);
   }
 
-  const mayWrite = (number: number) =>
+  const mayWrite = (ref: string, field: Field) =>
     state.phase === "connected" &&
     !state.verifying &&
-    canEdit(state, number) &&
-    !Object.values(state.tasks[number]?.saves ?? {}).some((s) => s.status === "saving");
+    canEditField(state, ref, field) &&
+    !Object.values(taskOf(state, ref)?.saves ?? {}).some((s) => s.status === "saving");
 
-  async function changeTask(number: number, change: TaskChange): Promise<void> {
-    const detail = state.tasks[number]?.detail;
-    if (!detail || !mayWrite(number) || !validChange(change) || matches(detail, change)) return;
+  function newSave(me: Me, detail: TaskDetail, change: TaskChange): Save {
+    const request = { expected: expectedOf(me), taskId: detail.task.id, version: detail.task.version, change, key: newKey() };
+    return { status: "saving", request, before: valueOf(detail, fieldOf(change)), at: now(), checked: false };
+  }
+
+  async function changeTask(ref: string, change: TaskChange): Promise<void> {
+    const detail = taskOf(state, ref)?.detail;
     const field = fieldOf(change);
-    if (state.tasks[number].saves[field]?.status === "unknown") return;
-    const before = detail.task.assignees.map((a) => a.id);
-    await write(number, field, { status: "saving", change, key: newKey(), before, checked: false }, false);
+    if (!state.me || !detail || !mayWrite(ref, field) || !validChange(change) || matches(detail, change)) return;
+    if (saveOf(ref, field)?.status === "unknown") return;
+    await write(ref, field, newSave(state.me, detail, change), false);
   }
 
-  /** After "unknown": the same request with the same key. */
-  async function checkTask(number: number, field: Field): Promise<void> {
-    const save = state.tasks[number]?.saves[field];
-    if (save?.status !== "unknown" || !mayWrite(number)) return;
-    await write(number, field, save, true);
+  /** After "unknown", by a click: read the task, then send the same request with the same key. */
+  async function checkTask(ref: string, field: Field): Promise<void> {
+    let save = saveOf(ref, field);
+    if (save?.status !== "unknown" || state.verifying || now() < (save.retryAt ?? 0)) return;
+    if (!(await stillHere())) return;
+    save = saveOf(ref, field);
+    if (save?.status !== "unknown") return;
+    if (now() - save.at >= KEY_LIFE) {
+      setSave(ref, field, undefined);
+      await loadTask(ref);
+      return;
+    }
+    if (!mayWrite(ref, field)) return;
+    const detail = await loadTask(ref);
+    save = saveOf(ref, field);
+    if (!detail || save?.status !== "unknown" || !mayWrite(ref, field)) return;
+    // A third value: someone else decided after the person did.
+    if (!sameValue(valueOf(detail, field), save.before) && !matches(detail, save.request.change)) {
+      setSave(ref, field, { ...save, status: "overtaken" });
+      return;
+    }
+    await write(ref, field, { ...save, request: { ...save.request, version: detail.task.version } }, true);
   }
 
-  /** After a definite failure: a new request with a new key. */
-  async function retryTask(number: number, field: Field): Promise<void> {
-    const save = state.tasks[number]?.saves[field];
-    const detail = state.tasks[number]?.detail;
-    if (save?.status !== "failed" || save.same || !detail || !mayWrite(number)) return;
-    let { change, before } = save;
+  /** After "limited": the same request. After a failure or "overtaken": a new one with a new key. */
+  async function retryTask(ref: string, field: Field): Promise<void> {
+    let save = saveOf(ref, field);
+    if (save?.status === "limited") {
+      if (state.verifying || now() < (save.retryAt ?? 0) || !(await stillHere())) return;
+      save = saveOf(ref, field);
+      if (save?.status === "limited" && mayWrite(ref, field)) await write(ref, field, save, false);
+      return;
+    }
+    const detail = taskOf(state, ref)?.detail;
+    if ((save?.status !== "failed" && save?.status !== "overtaken") || save.same) return;
+    if (!state.me || !detail || !mayWrite(ref, field)) return;
+    let { change } = save.request;
     if (change.assigneeIds !== undefined) {
+      // Redo only the person's own add or remove.
+      const before = Array.isArray(save.before) ? save.before : [];
       const wanted = change.assigneeIds;
       const removed = before.filter((id) => !wanted.includes(id));
       const added = wanted.filter((id) => !before.includes(id));
-      before = detail.task.assignees.map((a) => a.id);
-      const kept = before.filter((id) => !removed.includes(id));
+      const kept = detail.task.assignees.map((a) => a.id).filter((id) => !removed.includes(id));
       change = { assigneeIds: [...kept, ...added.filter((id) => !kept.includes(id))] };
     }
-    await write(number, field, { ...save, change, before, key: newKey() }, false);
+    await write(ref, field, newSave(state.me, detail, change), false);
   }
 
   // -------------------------------------------------------------------------
@@ -527,31 +962,42 @@ export function createSession(deps: {
 
   async function loadDecision(id: string): Promise<void> {
     const have = state.answers[id];
-    if (!state.me || have?.send || have?.notice?.kind === "answered") return;
+    if (!state.me || (have?.send && have.send.status !== "limited") || have?.notice?.kind === "answered") return;
     const current = startRead(`decision:${id}`);
     setDecision(id, { loading: true, error: null });
     try {
       const detail = await client.decision(id);
       if (!current()) return;
+      const same = await confirm();
+      if (!current()) return;
+      if (!same) return setDecision(id, { loading: false, error: "offline" });
       const old = state.answers[id];
-      const moved = old.detail && old.detail.decision.revision !== detail.decision.revision;
+      const moved = old.detail && old.detail.decision.revisionId !== detail.decision.revisionId;
       const drafted = Object.keys(old.picks).length || Object.values(old.texts).some(Boolean);
+      let notice = old.notice;
+      if (detail.status === "answered") {
+        notice = { kind: "answered", by: detail.answeredBy?.name ?? "Someone", at: detail.answeredAt ?? "", answerText: "", afterSend: false };
+      } else if (detail.status !== "open") {
+        notice = notice?.kind === "closed" ? notice : { kind: "closed", afterSend: false };
+      } else if (moved && drafted) {
+        notice = { kind: "changed" };
+      }
       setDecision(id, {
         detail,
         loading: false,
+        notice,
         ...(moved ? { picks: {}, texts: {} } : {}),
-        ...(moved && drafted ? { notice: { kind: "changed" as const } } : {}),
+        ...(detail.status !== "open" ? { send: null } : {}),
       });
     } catch (error) {
       if (!current()) return;
       const kind = readFailed(error);
-      if (kind === "access") return;
-      if (kind === "answered") {
-        const { by = "Someone", at = "", answerText: text = "" } = error as ClientError;
-        setDecision(id, { loading: false, notice: { kind: "answered", by, at, answerText: text, afterSend: false } });
-      } else {
-        setDecision(id, { loading: false, error: kind, ...(kind === "offline" ? {} : { detail: null }) });
+      if (!current()) return;
+      if (kind === "not_found") {
+        await confirm();
+        if (!current()) return;
       }
+      setDecision(id, { loading: false, error: kind, ...(kind === "offline" ? {} : { detail: null }) });
     }
   }
 
@@ -566,12 +1012,12 @@ export function createSession(deps: {
 
   const draftable = (id: string) => {
     const d = state.answers[id];
-    return d?.detail && !d.send ? d : null;
+    return d?.detail && (!d.send || d.send.status === "limited") ? d : null;
   };
 
-  function choose(id: string, questionId: string, choice: Choice): void {
+  function choose(id: string, questionId: string, value: string): void {
     const d = draftable(id);
-    if (d) setDecision(id, { picks: { ...d.picks, [questionId]: choice } });
+    if (d) setDecision(id, { picks: { ...d.picks, [questionId]: value } });
   }
 
   function describe(id: string, questionId: string, text: string): void {
@@ -580,20 +1026,41 @@ export function createSession(deps: {
   }
 
   const dropFromList = (id: string) => {
-    const { items } = state.decisions;
-    if (items) set({ decisions: { ...state.decisions, items: items.filter((d) => d.id !== id) } });
+    const { items, total } = state.decisions;
+    if (items?.some((d) => d.id === id)) {
+      set({ decisions: { ...state.decisions, items: items.filter((d) => d.id !== id), total: total - 1 } });
+    }
   };
 
   async function post(id: string, sending: Sending, again: boolean): Promise<void> {
     const gen = generation;
-    setDecision(id, { send: { ...sending, status: "sending", again }, notice: null });
+    setDecision(id, { send: { ...sending, status: "sending", again, retryAt: undefined }, notice: null });
+    if (checking) {
+      await checking;
+      if (gen !== generation) return;
+    }
     try {
-      await client.answer(id, sending.revision, sending.answers, sending.key);
+      await client.answer(sending.request);
     } catch (error) {
       if (gen !== generation) return;
-      const kind = failed(error);
-      if (kind === "access") return;
-      if (kind === "unknown" || (again && kind === "offline")) return setDecision(id, { send: { ...sending, status: "unknown" } });
+      const kind = kindOf(error);
+      if (kind === "access") return dropAll("access_removed");
+      // Never send it as the new person.
+      if (kind === "wrong_owner") return connect();
+      if (kind === "limited") {
+        const retryAt = retryAtOf(error);
+        if (again) return setDecision(id, { send: { ...sending, status: "unknown", retryAt } });
+        return setDecision(id, { send: { ...sending, status: "limited", retryAt }, notice: { kind: "not_sent" } });
+      }
+      if (kind === "offline") goOffline();
+      // A repeat that is refused or not taken says nothing about the first try.
+      const unsettled = kind === "unknown"
+        || (again && (kind === "offline" || kind === "forbidden" || kind === "no_action" || kind === "not_found"));
+      if (unsettled) {
+        setDecision(id, { send: { ...sending, status: "unknown" } });
+        if (kind === "no_action" || kind === "not_found") await confirm();
+        return;
+      }
       if (kind === "offline") return setDecision(id, { send: null, notice: { kind: "not_sent" } });
       if (kind === "changed") {
         setDecision(id, { send: null, detail: null, picks: {}, texts: {}, notice: { kind: "changed" } });
@@ -601,13 +1068,39 @@ export function createSession(deps: {
         return;
       }
       if (kind === "answered") {
-        const { by = "Someone", at = "", answerText: text = "" } = error as ClientError;
-        setDecision(id, { send: null, notice: { kind: "answered", by, at, answerText: text, afterSend: true } });
-      } else {
-        setDecision(id, { send: null, notice: { kind: kind === "forbidden" ? "forbidden" : "not_found" } });
+        const answer = (error as ClientError).answer;
+        const detail = state.answers[id]?.detail;
+        setDecision(id, {
+          send: null,
+          notice: {
+            kind: "answered",
+            by: answer?.by ?? "Someone",
+            at: answer?.at ?? "",
+            answerText: answer && detail ? answerText(detail, answer.answers, answer.comment) : "",
+            afterSend: true,
+          },
+        });
+        dropFromList(id);
+        await loadDecisions();
+        return;
       }
-      dropFromList(id);
-      await loadDecisions();
+      if (kind === "closed") {
+        setDecision(id, { send: null, notice: { kind: "closed", afterSend: true } });
+        dropFromList(id);
+        await Promise.all([loadDecision(id), loadDecisions()]);
+        return;
+      }
+      if (kind === "rejected") return setDecision(id, { send: null, notice: { kind: "rejected" } });
+      if (kind !== "forbidden" && kind !== "needs_atoll" && kind !== "no_action" && kind !== "not_found") {
+        return setDecision(id, { send: null, notice: { kind: "invalid" } });
+      }
+      setDecision(id, { send: null, notice: { kind } });
+      if (kind === "no_action" || kind === "not_found") {
+        await confirm();
+        if (gen !== generation) return;
+      }
+      if (kind === "forbidden" || kind === "not_found") dropFromList(id);
+      await Promise.all([kind === "forbidden" || kind === "needs_atoll" ? loadDecision(id) : null, loadDecisions()]);
       return;
     }
     if (gen !== generation) return;
@@ -616,20 +1109,47 @@ export function createSession(deps: {
     await loadDecisions();
   }
 
+  const maySend = () => state.phase === "connected" && !state.verifying && canAnswer(state);
+
   async function send(id: string): Promise<void> {
-    const d = draftable(id);
-    if (!d?.detail || d.loading || state.phase !== "connected" || state.verifying || !canAnswer(state)) return;
-    if (d.detail.decision.mode !== "answer" || (d.notice && d.notice.kind !== "changed" && d.notice.kind !== "not_sent")) return;
+    let d = draftable(id);
+    if (d?.send) {
+      // Held back by Atoll: not before its time, and first ask whose code this is.
+      if (now() < (d.send.retryAt ?? 0) || state.verifying || !(await stillHere())) return;
+      d = draftable(id);
+    }
+    if (!d?.detail || !state.me || d.loading || !maySend()) return;
+    if (d.notice && d.notice.kind !== "changed" && d.notice.kind !== "not_sent" && d.notice.kind !== "rejected") return;
     const answers = answersFor(d);
     if (!answers) return;
-    const { revision } = d.detail.decision;
-    await post(id, { status: "sending", again: false, answers, revision, key: newKey(), text: answerText(d.detail, answers) }, false);
+    const { revisionId } = d.detail.decision;
+    const held = d.send?.request;
+    // The same answer to the same version is the same request; anything else is a new one.
+    const sending: Sending = held && held.revisionId === revisionId && JSON.stringify(held.answers) === JSON.stringify(answers)
+      ? d.send!
+      : {
+        status: "sending",
+        again: false,
+        request: { expected: expectedOf(state.me), askId: id, revisionId, answers, key: newKey() },
+        text: answerText(d.detail, answers),
+        at: now(),
+      };
+    await post(id, sending, false);
   }
 
+  /** After "unknown", by a click: the same request with the same key, without reading first. */
   async function checkAnswer(id: string): Promise<void> {
-    const sending = state.answers[id]?.send;
-    if (sending?.status !== "unknown" || state.phase !== "connected" || state.verifying || !canAnswer(state)) return;
-    await post(id, sending, true);
+    let sending = state.answers[id]?.send;
+    if (sending?.status !== "unknown" || state.verifying || now() < (sending.retryAt ?? 0)) return;
+    if (!(await stillHere())) return;
+    sending = state.answers[id]?.send;
+    if (sending?.status !== "unknown") return;
+    if (now() - sending.at >= KEY_LIFE) {
+      setDecision(id, { send: null });
+      await Promise.all([loadDecision(id), loadDecisions()]);
+      return;
+    }
+    if (maySend()) await post(id, sending, true);
   }
 
   return {
@@ -638,10 +1158,25 @@ export function createSession(deps: {
       return () => { listeners.delete(listener); };
     },
     snapshot: () => state,
+    /** The plugin stops: drop everything, and send and show nothing more. */
+    dispose() {
+      unwatch();
+      dropAll("not_connected");
+      stopped = true;
+      listeners.clear();
+    },
     check,
+    watch,
     entryResult,
     reload,
     disconnect,
+    pickBoard,
+    showBoard,
+    loadBoard,
+    setFilter,
+    setQuery,
+    search,
+    lookup,
     openTask,
     loadTask,
     changeTask,
