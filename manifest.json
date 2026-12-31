@@ -2,12 +2,25 @@
   "id": "com.vmgdigital.atoll",
   "name": "Atoll",
   "apiVersion": 1,
-  "description": "See Atoll tasks inside Buzz: a project board page, live chips for task keys such as VC-6670, and cards for Atoll links.",
+  "minBuzzVersion": "1.0.21",
+  "description": "Use Atoll inside Buzz as yourself: your decisions and tasks, a project board, live chips for task keys such as EX-207, and cards for Atoll links.",
   "discovery": {
     "category": "productivity",
     "tags": ["Atoll", "Tasks", "Projects"]
   },
   "host": {
-    "networkOrigins": ["https://atoll-proxy.vmgautomation.com"]
+    "networkOrigins": ["https://atollhq.com"],
+    "secrets": [
+      {
+        "id": "atoll-access",
+        "label": "Atoll access code",
+        "origins": ["https://atollhq.com"],
+        "header": "Authorization",
+        "scheme": "Bearer",
+        "methods": ["GET", "POST", "PATCH"],
+        "pathPrefixes": ["/api/chat/v1/"],
+        "requestHeaders": ["idempotency-key"]
+      }
+    ]
   }
 }

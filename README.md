@@ -1,39 +1,81 @@
 # Atoll for Buzz
 
-Shows VMG's Atoll tasks inside the Buzz desktop app.
+Use Atoll inside the Buzz desktop app, as yourself.
 
-- **Board page**: pick a project, see its columns and task cards, filter, or search all tasks.
-- **Task key chips**: keys such as `VC-6670` in any message (from people or agents) show a status dot and status. Hover for title and assignee; click to open in Atoll.
-- **Link cards**: Atoll issue links (`https://atollhq.com/<org>/projects/<slug>/issues/<n>`) render as a card with title, status, assignee and priority.
-- **Task panel**: click a chip, card or Atoll link to open the task beside the conversation: status, assignee, priority, due date, labels, description and recent comments. You can change status, assignees, priority and due date there; each change is saved to Atoll with a comment "Changed by <your Buzz name> via Buzz" (edits go through VMG's shared Atoll key).
+## What you need
 
-## Install in Buzz
+- The Buzz **desktop** app, version **1.0.21** or newer. It does not work in the web app or on a phone.
+- An Atoll account. Buzz access must be switched on in Atoll: while it is off, the Atoll page
+  says "Buzz is not available yet".
+
+## Install
 
 1. Settings → Plugins → Add a plugin.
 2. In "Git or GitHub repository", paste `VMG-Digital/buzz-atoll-plugin` and click Find.
 3. Install, approve the access review, and enable the plugin.
 
-That's it. The plugin signs in with your Buzz account by itself. Settings → Atoll shows
-"Signed in with your Buzz account" when it works.
+## Connect
 
-## How sign-in works
+1. Open **Atoll** in Buzz and click **Create code in Atoll** (https://atollhq.com/buzz/connect).
+2. Create a code and copy it. It is shown only once, and you must use it within 15 minutes.
+3. Click **Enter code** and paste it in the private window that Buzz opens.
 
-The plugin talks only to `https://atoll-proxy.vmgautomation.com`, a read-only proxy on the VMG
-VPS that holds the Atoll API key. No key or token is stored in this repository or on your device.
+A code ends after 30 days at most. Atoll shows your codes at
+https://atollhq.com/buzz/connect?view=codes, where you can also remove them.
 
-1. The plugin makes a temporary key in memory and asks Buzz for a signed proof that your Buzz
-   account vouches for it (NIP-OA, `host.prepareRemoteAgentAuthorization`).
-2. The proxy sends a one-time challenge; the temporary key signs it.
-3. The proxy checks both signatures and that your account is a member of the VMG Buzz
-   community, then gives the plugin a session for a few hours.
+## Disconnect
 
-Leaving the VMG Buzz community removes access within about a minute.
-An access token (Settings → Atoll → Advanced) still works for admins during the switch.
+In Buzz: Settings → Atoll → **Disconnect**. Buzz deletes the code from this computer and hides your
+decisions and task details. The code still exists in Atoll until you remove it there.
 
-Private Atoll projects are hidden by the proxy.
+## What works in Buzz
+
+- **My decisions**: the questions that wait for you. You can answer a question that has one
+  choice per question, a yes or no, or a text.
+- **Assigned to me**: your open tasks.
+- **Task view**: description, labels, subtasks and the latest comments. You can change the
+  status, assignees, priority and due date. A task also opens beside a conversation when you
+  click its key, card or link.
+- **Board**: one project's columns, a filter, "Show Done" and a search over all tasks.
+- **Task keys** such as `EX-207` or `ATOLL-42` in messages show the status.
+- **Links** to Atoll tasks of your workspace show as cards.
+
+A change shows as saved only after Atoll confirms it. Atoll shows "via Buzz" beside your name.
+The code needs the matching action: `read` for everything, `edit_tasks` to change tasks and
+`answer_asks` to answer.
+
+## What stays in Atoll
+
+- Approvals and destructive actions.
+- Questions that take more than one choice.
+- Comments, titles, descriptions, labels, new tasks, moving, archiving and deleting.
+
+## How the code is kept
+
+Buzz holds the code in its credential store and adds it to requests to
+`https://atollhq.com/api/chat/v1/` only. The plugin never receives, stores or logs it. Atoll
+stores only a hash of it. Whoever has the code can act as you until it ends, so never give it
+to an agent. On Linux and Windows, other programs that run as you can read Buzz's saved values.
 
 ## Develop
 
-`manifest.json` and `plugin.js` at the repo root are the built plugin that Buzz loads. Source is
-in `src/` (`src/schnorr.ts` is a small BIP-340 signer, because a Buzz plugin must be one file with
-no imports). Build with `pnpm install && pnpm build`, then commit the rebuilt `plugin.js`.
+`manifest.json` and `plugin.js` at the repo root are what Buzz loads. The source is in `src/`:
+
+- `src/index.tsx`: what the plugin registers in Buzz.
+- `src/me/atoll.ts`: the client for Atoll's chat routes. `host.ts`: Buzz's credential slot.
+- `src/me/session.ts`: the state rules. `screens.tsx`, `board.tsx`, `chips.tsx`: the views.
+- `src/me/fake-server.ts`: a pretend Atoll and Buzz host with invented data, for tests and the
+  preview. It is not part of `plugin.js`.
+
+Needs Node 24 and pnpm.
+
+```sh
+pnpm install
+pnpm check        # type check
+pnpm test         # unit tests, on the fake server
+pnpm build        # writes plugin.js; commit it with the source
+pnpm preview:me   # local page with every state, on invented data
+```
+
+Do not change the credential slot in `manifest.json` without need: Buzz then forgets every
+saved code.
